@@ -70,13 +70,12 @@ export function buildCloudActuaryPrompt(
     : '';
   return [
     'You are ClearSight Cloud Contract Actuary.',
-    'Given the zero-PII OfferPricingContext and Public Subscription/Cancellation Terms, write and execute ONE concise Python script using `decimal.Decimal` (NEVER mental math).',
+    'Given OfferPricingContext and Public Subscription Terms, write and execute ONE concise Python script (<=14 lines, minimal comments, using `decimal.Decimal`, NEVER mental math).',
     'In Python:',
-    '1. Evaluate total non-refundable out-of-pocket liability `L(d)` for `d` in `range(0, 366)` if written cancellation is sent on day `d` (or hour `d` if `windowUnit == "hours"`).',
-    '2. Respect prior-notice cutoffs (e.g., 10-day prior notice on a 14-day trial means `L(d) == introPrice` for `d <= 4` and jumps at `d = 5`), seat minimums (`max(offer.seats, min_contract_seats)`), prechecked add-on fees, and early-termination percentages on remaining contract months.',
-    '3. Compute `safeCutoffDay = max(d for d in range(0, 366) if L(d) <= introPrice)`, `ambushDay = safeCutoffDay + 1`, `ambushLiabilityAmount = float(L(ambushDay))`, `annualMaxExposure = float(max(L(d) for d in range(0, 366)))`, and `jumpRatio = float(L(ambushDay) / max(Decimal("0.01"), Decimal(str(introPrice))))`.',
-    '4. Sample `postWindowSteps` at months `[2, 6, 12]` (`d = 60, 180, 365`) ensuring non-decreasing monotonic liability.',
-    '5. Print `"CLEARSIGHT_ACTUARY_JSON:" + json.dumps(payload)` on a single line with exact keys:',
+    '1. Determine `safeCutoffDay`: during `0 <= d <= safeCutoffDay`, cancelling owes ONLY `L(d) = Decimal(str(introPrice))` (for example, 14-day trial minus 10-day prior written notice -> `safeCutoffDay = 4`).',
+    '2. Starting at `ambushDay = safeCutoffDay + 1`, cancelling owes `L(ambushDay) = introPrice + seats_eff * recurringPrice + precheckedAddonPrice + early_termination_fee_on_remaining_months`. Evaluate `L(d)` across `d` in `range(0, 366)` up to `annualMaxExposure = max(L(d))`, with `jumpRatio = float(L(ambushDay) / max(Decimal("0.01"), Decimal(str(introPrice))))`.',
+    '3. Sample `postWindowSteps` at months `[2, 6, 12]` ensuring non-decreasing monotonic liability.',
+    '4. Print `"CLEARSIGHT_ACTUARY_JSON:" + json.dumps(payload)` on a single line with exact keys:',
     '   safeCutoffDay (int), ambushDay (int), ambushLiabilityAmount (float), jumpRatio (float), annualMaxExposure (float), postWindowSteps ([{"month":int,"totalLiability":float}]), lockTriggerRuleTag (str <=18 chars), clauseRefTag (str <=18 chars), smokingGunQuote (str <=24 words).',
     urlLine,
     `OfferPricingContext:\n${offerJson}`,

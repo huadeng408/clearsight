@@ -46,7 +46,7 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
     ? `Owe ${formatMoney(report.currencySymbol, adjustedAmbush)}`
     : `Day ${report.ambushDay}: ${formatMoney(report.currencySymbol, adjustedAmbush)}`;
   const ambushSubline = isHourWindow
-    ? 'Penalty + non-refundable add-on'
+    ? 'Locked past 24h cutoff'
     : `Missed ${Math.max(1, windowUnits - report.safeCutoffDay)}-day notice`;
 
   const step1Y = 66;
