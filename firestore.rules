@@ -1,0 +1,31 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Public crowd-shield actuary cache keyed by SHA256(SHA256(ToS) + canonicalJson(OfferPricingContext))
+    // Create-only to prevent cache poisoning or overwriting verified models.
+    match /terms_audits/{compositeHash} {
+      allow get: if compositeHash.matches('^[a-f0-9]{64}$');
+      allow create: if request.auth != null
+        && compositeHash.matches('^[a-f0-9]{64}$')
+        && request.resource.data.keys().hasAll([
+          'cacheKey',
+          'safeCutoffDay',
+          'ambushDay',
+          'ambushLiabilityAmount',
+          'annualMaxExposure',
+          'smokingGunQuote',
+          'schemaVersion'
+        ])
+        && request.resource.data.cacheKey == compositeHash
+        && request.resource.data.schemaVersion == 2
+        && request.resource.data.ambushLiabilityAmount is number
+        && request.resource.data.ambushLiabilityAmount >= 0;
+      allow update, delete: if false;
+    }
+
+    // Per-user non-sensitive accessibility preferences
+    match /users/{uid}/prefs/{docId} {
+      allow read, write: if request.auth != null && request.auth.uid == uid;
+    }
+  }
+}
