@@ -52,15 +52,17 @@ export function passesLuhnCheck(digitsOnly: string): boolean {
   return sum % 10 === 0;
 }
 
-const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
-const SSN_RE = /(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)/g;
+const EMAIL_RE =
+  /(?<![$€£¥§A-Za-z0-9])[A-Za-z0-9%]{1,32}(?:(?:[.+_-]+|\s{1,3}\.\s{0,3}|\s{0,3}[+_-]+\s{0,3})[A-Za-z0-9%]{1,32}){0,6}\s{0,6}@\s{0,6}[A-Za-z0-9]{1,63}(?:\s{0,3}-\s{0,3}[A-Za-z0-9]{1,63}){0,4}(?:(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}|\s{0,4}\.\s{0,4}[A-Za-z]{2,24})\b/g;
+const SSN_RE = /(?<!\d)\d{3}\s{0,4}-\s{0,4}\d{2}\s{0,4}-\s{0,4}\d{4}(?!\d)/g;
 const CN_ID_RE = /(?<!\d)\d{17}[\dXx](?![0-9A-Za-z])/g;
 const MASKED_CARD_TAIL_RE =
   /(?:••••|\*{4}|xxxx)[\s-]*(?:••••|\*{4}|xxxx)?[\s-]*(?:••••|\*{4}|xxxx)?[\s-]*\d{4}\b/gi;
 const CANDIDATE_CARD_RE = /(?<!\d)(?:\d[ -]*?){13,19}(?!\d)/g;
-const PHONE_RE = /(?:\+\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/g;
+const PHONE_RE =
+  /(?:\+\d{1,3}(?:[ \t]*[.-][ \t]*|\s+)?)?\(?\d{3}\)?(?:[ \t]*[.-][ \t]*|\s+)\d{3}(?:[ \t]*[.-][ \t]*|\s+)\d{4}\b/g;
 const SECRET_KEY_RE =
-  /\b(?:sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{33}|ghp_[A-Za-z0-9]{20,})\b/g;
+  /\b(?:sk-(?:[A-Za-z0-9]|\s{0,2}[_-]\s{0,2}[A-Za-z0-9]){16,96}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{33}|ghp_[A-Za-z0-9]{20,})\b/g;
 
 export function scrubPersonalIdentifiers(rawText: string): ScrubbedTextResult {
   const redactedSpans: string[] = [];
@@ -1100,6 +1102,23 @@ function extractPageTextOperators(
     curY = nextY;
   };
 
+  const shouldJoinTightIdentifierTokens = (left: string, right: string): boolean => {
+    const prevChar = left[left.length - 1] ?? '';
+    const nextChar = right[0] ?? '';
+    if (prevChar === '@' || nextChar === '@') return true;
+    if (/^\.[A-Za-z0-9]/.test(right) && /[A-Za-z0-9]$/.test(left)) return true;
+    if (/[A-Za-z0-9][+_-]$/.test(left) && /^[A-Za-z0-9]/.test(right)) return true;
+    if ((/\d$/.test(left) && /^-\d/.test(right)) || (/\d-$/.test(left) && /^\d/.test(right))) {
+      return true;
+    }
+    if (/@[A-Za-z0-9-]+\.$/.test(left) && /^[A-Za-z0-9]/.test(right)) return true;
+    if (!/@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.$/.test(left)) {
+      if (/[a-z0-9]\.$/.test(left) && /^[a-z0-9]/.test(right)) return true;
+      if (/[A-Z]{2,}\.$/.test(left) && /^[A-Z]{2,}/.test(right)) return true;
+    }
+    return false;
+  };
+
   const appendSegment = (seg: string, extraKernAdvancePx = 0) => {
     if (!seg) return;
     const effSize = Math.max(4, tfSize * tmScale);
@@ -1111,11 +1130,8 @@ function extractPageTextOperators(
       out += seg;
     } else {
       const gapBeyondTightBound = curX - lastSegmentTightEndX;
-      const prevChar = out[out.length - 1] ?? '';
-      const nextChar = seg[0] ?? '';
-      const isEmailJoin = prevChar === '@' || nextChar === '@';
       if (
-        isEmailJoin ||
+        shouldJoinTightIdentifierTokens(out, seg) ||
         (gapBeyondTightBound >= -effSize * 3 && gapBeyondTightBound <= effSize * 0.24) ||
         /\s$/.test(out) ||
         /^\s/.test(seg)
@@ -1189,16 +1205,27 @@ function extractPageTextOperators(
         const effSize = Math.max(4, tfSize * tmScale);
         let line = '';
         let kernAdvancePx = 0;
+        let pendingSpace = false;
         for (const item of arrTok.items) {
-          if (item.kind === 'str') {
-            line += decodePdfLiteralString(item.raw, activeFont, state);
-          } else if (item.kind === 'hex') {
-            line += decodePdfHexToken(item.raw, activeFont, state);
+          if (item.kind === 'str' || item.kind === 'hex') {
+            const seg =
+              item.kind === 'str'
+                ? decodePdfLiteralString(item.raw, activeFont, state)
+                : decodePdfHexToken(item.raw, activeFont, state);
+            if (seg) {
+              if (pendingSpace && line && !/\s$/.test(line) && !/^\s/.test(seg)) {
+                if (!shouldJoinTightIdentifierTokens(line, seg)) {
+                  line += ' ';
+                  kernAdvancePx -= 0.32 * effSize;
+                }
+              }
+              line += seg;
+              pendingSpace = false;
+            }
           } else if (item.kind === 'num') {
             kernAdvancePx += (-item.value / 1000) * effSize;
-            if (item.value <= -140) {
-              line += ' ';
-              kernAdvancePx -= 0.32 * effSize;
+            if (item.value <= -260) {
+              pendingSpace = true;
             }
           }
         }
@@ -1683,7 +1710,7 @@ export function inspectAndScrubPdfPayload(pdfBase64NoPrefix: string): PdfAirlock
   assertZeroPiiEgress(scrubbed.sanitizedText, scrubbed.redactedSpans);
 
   return {
-    scrubbedExtractedText: scrubbed.sanitizedText.slice(0, 28000),
+    scrubbedExtractedText: scrubbed.sanitizedText.slice(0, 160000),
     redactedSpans: scrubbed.redactedSpans,
     redactionCount: scrubbed.redactionCount,
     decompressedStreamCount,

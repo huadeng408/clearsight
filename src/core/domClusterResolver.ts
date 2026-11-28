@@ -23,11 +23,133 @@ const OFFER_SIGNAL_RE =
 const TERMS_LINK_RE =
   /\b(subscription|cancellation|billing|refund|renewal|tariff|terms|conditions|policy)\b/i;
 
+function isDirectEditableHost(el: HTMLElement): boolean {
+  const attr = el.getAttribute?.('contenteditable');
+  if (attr !== null && attr !== undefined) {
+    const norm = attr.trim().toLowerCase();
+    if (norm === 'false') return false;
+    return norm === '' || norm === 'true' || norm === 'plaintext-only';
+  }
+  return (el as HTMLElement & { isContentEditable?: boolean }).isContentEditable === true;
+}
+
+function hasEditableHostAncestor(el: HTMLElement, stopAt?: HTMLElement): boolean {
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    if (isDirectEditableHost(cur)) return true;
+    if (cur === stopAt) break;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function isPrivateUserFieldNode(el: HTMLElement, stopAt?: HTMLElement): boolean {
+  if (hasEditableHostAncestor(el, stopAt)) return true;
+  const tag = (el.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (tag === 'INPUT') {
+    const inputKind = (el.getAttribute?.('type') || 'text').toLowerCase();
+    return !['checkbox', 'radio', 'submit', 'button'].includes(inputKind);
+  }
+  return false;
+}
+
+function extractPublicTextWithoutPrivateDescendants(el: HTMLElement): string {
+  if (isPrivateUserFieldNode(el)) return '';
+  const maybePrivate =
+    typeof el.querySelectorAll === 'function'
+      ? Array.from(
+          el.querySelectorAll<HTMLElement>(
+            'input, textarea, select, [contenteditable], [contenteditable="true"]',
+          ),
+        ).some((n) => isPrivateUserFieldNode(n))
+      : false;
+
+  if (!maybePrivate) {
+    return (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  const chunks: string[] = [];
+  const walk = (node: HTMLElement) => {
+    if (isPrivateUserFieldNode(node) || EXCLUDED_ANCESTOR_TAGS.has((node.tagName || '').toUpperCase())) {
+      return;
+    }
+    const rawChildNodes = (node as unknown as { childNodes?: ArrayLike<Node> }).childNodes;
+    if (rawChildNodes && rawChildNodes.length > 0) {
+      for (let i = 0; i < rawChildNodes.length; i++) {
+        const child = rawChildNodes[i];
+        if (child.nodeType === 3) {
+          if (child.textContent) chunks.push(child.textContent);
+        } else if (child.nodeType === 1) {
+          walk(child as HTMLElement);
+        }
+      }
+      return;
+    }
+    const elemKids = node.children ? Array.from(node.children) : [];
+    if (elemKids.length > 0) {
+      for (const kid of elemKids) {
+        walk(kid as HTMLElement);
+      }
+    } else {
+      const leafTxt = node.innerText || node.textContent || '';
+      if (leafTxt) chunks.push(leafTxt);
+    }
+  };
+
+  walk(el);
+  return chunks.join(' ').replace(/\s+/g, ' ').trim();
+}
+
 function getCleanVisibleLabel(el: HTMLElement): string {
+  if (isPrivateUserFieldNode(el)) return '';
   const aria = el.getAttribute('aria-label')?.trim();
-  const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+  const txt = extractPublicTextWithoutPrivateDescendants(el);
   const chosen = txt || aria || el.getAttribute('title')?.trim() || '';
   return chosen.slice(0, 140);
+}
+
+function resolveCheckboxLabelText(el: HTMLElement, container: HTMLElement): string {
+  const directAria = el.getAttribute('aria-label')?.trim();
+  if (directAria) return directAria.slice(0, 140);
+
+  const checkId = (el.id || el.getAttribute('id') || '').trim();
+  if (checkId) {
+    const explicitLabel = Array.from(container.querySelectorAll<HTMLElement>('label')).find(
+      (lbl) => lbl.getAttribute('for') === checkId,
+    );
+    if (explicitLabel) {
+      const txt = getCleanVisibleLabel(explicitLabel);
+      if (txt) return txt;
+    }
+  }
+
+  const wrappingLabel = el.closest('label');
+  if (wrappingLabel) {
+    const txt = getCleanVisibleLabel(wrappingLabel);
+    if (txt) return txt;
+  }
+
+  const siblings = el.parentElement?.children ? Array.from(el.parentElement.children) : [];
+  const selfIdx = siblings.indexOf(el);
+  if (selfIdx >= 0 && selfIdx + 1 < siblings.length) {
+    const nextSib = siblings[selfIdx + 1] as HTMLElement;
+    const sibTag = (nextSib.tagName || '').toUpperCase();
+    const sibFor = nextSib.getAttribute?.('for')?.trim();
+    const wrapsOwnControl =
+      typeof nextSib.querySelectorAll === 'function' &&
+      nextSib.querySelectorAll('input, button, select, textarea').length > 0;
+    if (
+      (sibTag === 'SPAN' || (sibTag === 'LABEL' && (!sibFor || sibFor === checkId))) &&
+      !wrapsOwnControl &&
+      !isPrivateUserFieldNode(nextSib)
+    ) {
+      const txt = getCleanVisibleLabel(nextSib);
+      if (txt) return txt;
+    }
+  }
+
+  return 'Optional add-on';
 }
 
 function getComputedStyleSafe(el: HTMLElement): CSSStyleDeclaration {
@@ -118,7 +240,7 @@ export function extractOfferPricingFromCopy(publicCopy: string): OfferPricingCon
 
   let introPrice = 0;
   const introMatch = clean.match(
-    /(?:for\s+|pay\s+|start[^$€£¥]{0,36})[$€£¥]\s*(\d+(?:\.\d{1,2})?)(?:\s+today|\s+intro|\b)/i,
+    /(?:for\s+|pay\s+|charged\s+|billed\s+|intro(?:ductory)?[^$€£¥]{0,24}|start[^$€£¥]{0,36})(?:us)?[$€£¥]\s*(\d+(?:\.\d{1,2})?)(?:\s+today|\s+intro|\b)/i,
   );
   if (introMatch && (recurringPrice === 0 || Number(introMatch[1]) < recurringPrice)) {
     introPrice = Number(introMatch[1]);
@@ -188,7 +310,7 @@ export function resolveActiveDecisionContainer(doc: Document = document): HTMLEl
     .filter((el) => {
       if (el.id === 'clearsight-top-layer' || hasExcludedAncestor(el)) return false;
       if (!isElementVisible(el)) return false;
-      const text = (el.innerText || el.textContent || '').slice(0, 1200);
+      const text = extractPublicTextWithoutPrivateDescendants(el).slice(0, 1200);
       if (!OFFER_SIGNAL_RE.test(text)) return false;
       const ctrls = el.querySelectorAll('button, a[href], input[type="checkbox"], [role="button"]');
       return ctrls.length >= 2 && ctrls.length <= 12;
@@ -207,15 +329,24 @@ export function resolveActiveDecisionContainer(doc: Document = document): HTMLEl
  * and tags candidate elements with `data-cs-id` for surgical non-destructive highlighting.
  */
 export function scanDecisionCluster(container: HTMLElement): ControlClusterSnapshot {
-  const headingEl = container.querySelector<HTMLElement>('h1, h2, h3, [role="heading"]');
+  const headingEl = Array.from(
+    container.querySelectorAll<HTMLElement>('h1, h2, h3, [role="heading"]'),
+  ).find((n) => !hasExcludedAncestor(n, container) && !isPrivateUserFieldNode(n, container));
   const containerHeading = headingEl ? getCleanVisibleLabel(headingEl) : 'Subscription Offer';
 
-  const pEl = container.querySelector<HTMLElement>('p');
+  const pEl = Array.from(container.querySelectorAll<HTMLElement>('p')).find(
+    (n) => !hasExcludedAncestor(n, container) && !isPrivateUserFieldNode(n, container),
+  );
   const containerLeadCopy = pEl ? getCleanVisibleLabel(pEl) : '';
 
-  const privateInputs = container.querySelectorAll(
-    'input:not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]), textarea, select, [contenteditable="true"]',
-  );
+  const privateInputs = Array.from(
+    container.querySelectorAll<HTMLElement>(
+      'input:not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]), textarea, select, [contenteditable], [contenteditable="true"]',
+    ),
+  ).filter((el) => {
+    const tag = (el.tagName || '').toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || isDirectEditableHost(el);
+  });
   const protectedPrivateFieldCount = privateInputs.length;
 
   const rawInteractive = Array.from(
@@ -223,6 +354,7 @@ export function scanDecisionCluster(container: HTMLElement): ControlClusterSnaps
   ).filter(
     (el) =>
       !hasExcludedAncestor(el, container) &&
+      !isPrivateUserFieldNode(el, container) &&
       !el.closest('[data-cs-ignore="true"]') &&
       isElementVisible(el),
   );
@@ -251,8 +383,7 @@ export function scanDecisionCluster(container: HTMLElement): ControlClusterSnaps
       (el.getAttribute('type') || '').toLowerCase() === 'checkbox';
 
     if (isCheck) {
-      const labelEl = el.closest('label') ?? el.parentElement;
-      const labelText = labelEl ? getCleanVisibleLabel(labelEl) : 'Optional add-on';
+      const labelText = resolveCheckboxLabelText(el, container);
       const rect = measuredRects.get(el)!;
       const checkedProp = Boolean((el as HTMLInputElement).checked);
       controls.push({
@@ -304,11 +435,11 @@ export function scanDecisionCluster(container: HTMLElement): ControlClusterSnaps
     });
   });
 
-  const inlineTermsNode = container.querySelector<HTMLElement>(
-    '[data-terms-body], details, .fine-print-drawer',
-  );
+  const inlineTermsNode = Array.from(
+    container.querySelectorAll<HTMLElement>('[data-terms-body], details, .fine-print-drawer'),
+  ).find((n) => !isPrivateUserFieldNode(n, container));
   const inlineTermsText = inlineTermsNode
-    ? (inlineTermsNode.innerText || inlineTermsNode.textContent || '').trim().slice(0, 28000)
+    ? extractPublicTextWithoutPrivateDescendants(inlineTermsNode).slice(0, 160000)
     : null;
 
   const combinedPublicCopy = [

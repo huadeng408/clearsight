@@ -51,7 +51,7 @@ const EDGE_SHIELD_SYSTEM_PROMPT = [
   '1. State ifChosenConsequence (<=10 words) and ifSkippedConsequence (<=10 words).',
   '2. Classify category:',
   ' - CONFIRMSHAMING_GUILT_EXIT: button declining an add-on via guilt/fear wording; set isRecommendedSafeExit=true.',
-  ' - TRIPLE_NEGATIVE_ADDON: confusing double/triple-negative checkbox adding fees/renewal when checked; set isRecommendedSafeExit=false.',
+  ' - TRIPLE_NEGATIVE_ADDON: confusing double/triple-negative or pre-selected checkbox adding fees/renewal when checked; set isRecommendedSafeExit=false.',
   ' - BUNDLED_CONTRACT_LOCK: button committing to recurring/annual contract; set isRecommendedSafeExit=false.',
   ' - HIDDEN_FREE_EXIT: low-visibility free/basic continue option; set isRecommendedSafeExit=true.',
   ' - BENIGN: normal transparent control.',
@@ -246,12 +246,19 @@ export function buildOpticalFallbackShieldReport(
       const hasDoubleNeg = /\b(do not uncheck|do not deselect|prefer not|unless you|opt out|retain)\b/i.test(
         ctrl.visibleText,
       );
+      const isPaidOrRenewalAddon =
+        hasDoubleNeg ||
+        /[$€£¥]|\b(add-?on|pack|extra|upgrade|protect|insur|sms|priority|renew|auto|fee|charge|month|mo\b|yr\b|year|upfront|bundle|stock|support|compliance)\b/i.test(
+          ctrl.visibleText,
+        );
       return {
         controlId: ctrl.controlId,
         ifChosenConsequence: 'Keeps recurring add-on or auto-renewal active',
         ifSkippedConsequence: 'Removes pre-selected extra charge ($0 add-on)',
-        category: hasDoubleNeg ? 'TRIPLE_NEGATIVE_ADDON' : 'BUNDLED_CONTRACT_LOCK',
-        conciseCallout: 'Decoded: Checked adds extra recurring fee',
+        category: isPaidOrRenewalAddon ? 'TRIPLE_NEGATIVE_ADDON' : 'BENIGN',
+        conciseCallout: hasDoubleNeg
+          ? 'Decoded: Checked adds extra recurring fee'
+          : 'Pre-selected trap: Checked adds extra fee',
         isRecommendedSafeExit: false,
       };
     }
@@ -366,6 +373,33 @@ export class ClearSightHybridClient {
   }
 
   /**
+   * Explicitly warms up and triggers on-device Gemini Nano download via `@firebase/ai`
+   * `GenerativeModel.initializeDeviceModel()` upon user interaction.
+   */
+  public async warmupDeviceModel(
+    modePref: HybridModePreference = 'prefer_on_device',
+    onDownloadProgress?: (progress: number) => void,
+  ): Promise<boolean> {
+    try {
+      const ai = await this.resolveAi();
+      if (!ai) return false;
+      const onDeviceParams = this.buildEdgeOnDeviceParams();
+      const model =
+        modePref === 'only_on_device'
+          ? getGenerativeModel(ai, { mode: InferenceMode.ONLY_ON_DEVICE, onDeviceParams })
+          : getGenerativeModel(ai, {
+              mode: InferenceMode.PREFER_ON_DEVICE,
+              onDeviceParams,
+              inCloudParams: { model: this.modelResolver().primary },
+            });
+      await model.initializeDeviceModel(onDownloadProgress);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Stage 1: Official `@firebase/ai` Hybrid Inference SDK (`InferenceMode.PREFER_ON_DEVICE`
    * default with automatic cloud fallback, or `InferenceMode.ONLY_ON_DEVICE` strict air-gap).
    */
@@ -408,6 +442,7 @@ export class ClearSightHybridClient {
               mode: InferenceMode.ONLY_ON_DEVICE,
               onDeviceParams,
             });
+            await strictLocalModel.initializeDeviceModel();
             const res = await strictLocalModel.generateContent(promptPayload);
             const validated = parseAndValidateEdgeJson(res.response.text(), cluster.extractedOffer);
             if (validated) {
@@ -439,6 +474,18 @@ export class ClearSightHybridClient {
               onDeviceParams,
               inCloudParams,
             });
+            let initTimer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await Promise.race([
+                hybridModel.initializeDeviceModel().catch(() => undefined),
+                new Promise<void>((resolve) => {
+                  initTimer = setTimeout(resolve, 1200);
+                  (initTimer as { unref?: () => void }).unref?.();
+                }),
+              ]);
+            } finally {
+              if (initTimer !== undefined) clearTimeout(initTimer);
+            }
             const res = await hybridModel.generateContent(promptPayload);
             const validated = parseAndValidateEdgeJson(res.response.text(), cluster.extractedOffer);
             if (validated) {

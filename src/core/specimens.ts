@@ -77,6 +77,72 @@ const TEAM_OFFER: OfferPricingContext = {
   seats: 3,
 };
 
+const MSA_ARTICLE_TITLES: readonly [string, string][] = [
+  ['DEFINITIONS & INTERPRETATION', 'capitalized governance terms, workspace tenants, authorized seats, and documentary precedence'],
+  ['SUBSCRIPTION ACCESS & COMMERCIAL PRICING', 'introductory access provisioning, entitlement activation, and recurring billing authorization'],
+  ['LICENSE GRANT & PERMITTED CREATIVE USE', 'non-exclusive desktop and cloud rendering rights, font embedding, and commercial output ownership'],
+  ['ACCEPTABLE USE & PROHIBITED WORKFLOWS', 'automated scraping restrictions, cryptographic key sharing bans, and synthetic benchmark limits'],
+  ['CLOUD WORKSPACE STORAGE & SYNC ARCHITECTURE', 'versioned project repositories, regional replication, and collaboration metadata retention'],
+  ['CUSTOMER CONTENT OWNERSHIP & FEEDBACK', 'exclusive subscriber title to original artwork, timelines, and voluntary feature suggestions'],
+  ['THIRD-PARTY PLUGINS & INTEROPERABILITY', 'external extension sandboxes, webhook connectors, and non-warranted vendor integrations'],
+  ['SERVICE LEVEL OBJECTIVES & MAINTENANCE', 'scheduled infrastructure windows, telemetry monitoring, and service credit sole remedies'],
+  ['TECHNICAL SUPPORT & ESCALATION CHANNELS', 'severity classification tiers, business-hour response targets, and diagnostic log cooperation'],
+  ['IDENTITY ACCESS MANAGEMENT & TENANT SECURITY', 'single sign-on federation, role-based permissions, and credential compromise reporting'],
+  ['SUPPLEMENTAL ASSET LIBRARIES & OPTIONAL ADD-ONS', 'royalty-free stock licensing, editorial exclusions, and optional bundled add-on enrollment'],
+  ['DATA PROCESSING & SUBPROCESSOR GOVERNANCE', 'controller-processor instructions, cross-border transfer safeguards, and subprocessor notices'],
+  ['CONFIDENTIALITY & NON-DISCLOSURE OBLIGATIONS', 'proprietary roadmap protection, reasonable care standards, and compelled legal disclosure'],
+  ['INTELLECTUAL PROPERTY INDEMNIFICATION', 'third-party infringement defense, prompt tender procedures, and mitigation modifications'],
+  ['SUBSCRIBER INDEMNITIES & CONTENT COMPLIANCE', 'clearance of uploaded media, likeness permissions, and defense against unauthorized uploads'],
+  ['REPRESENTATIONS, WARRANTIES & DISCLAIMERS', 'corporate authority, conformance to published documentation, and implied warranty exclusions'],
+  ['LIMITATION OF INDIRECT & CONSEQUENTIAL DAMAGES', 'exclusion of lost profits, aggregate liability caps, and essential purpose allocation'],
+  ['AUDIT RIGHTS, TELEMETRY & SEAT VERIFICATION', 'automated seat concurrency checks, true-up invoicing, and books-and-records inspection'],
+  ['RENEWAL LOCK, NOTICE WINDOW & EARLY TERMINATION', 'prior written cancellation deadlines, annual commitment conversion, and early termination fees'],
+  ['SUSPENSION FOR NON-PAYMENT OR SECURITY RISK', 'overdue charge cure notices, emergency threat isolation, and service restoration protocols'],
+  ['EXPORT ADMINISTRATION & SANCTIONS COMPLIANCE', 'embargoed jurisdiction screening, dual-use technology restrictions, and end-user assurances'],
+  ['FORCE MAJEURE & INFRASTRUCTURE CONTINUITY', 'events beyond reasonable control, disaster recovery failover, and excusable delay notices'],
+  ['GOVERNING LAW, VENUE & DISPUTE RESOLUTION', 'choice of substantive law, informal executive negotiation, and binding judicial forum'],
+  ['GENERAL PROVISIONS, SEVERABILITY & ENTIRETY', 'order of precedence, non-waiver of remedies, assignment consent, and complete integration'],
+];
+
+function buildCreativeStudio24PageMsa(): string {
+  const pages: string[] = [];
+  for (let i = 0; i < MSA_ARTICLE_TITLES.length; i++) {
+    const pageNum = i + 1;
+    const [title, scope] = MSA_ARTICLE_TITLES[i];
+    const blocks: string[] = [
+      `--- PAGE ${pageNum} OF 24 | CREATIVESTUDIO PRO — MASTER SUBSCRIPTION & CANCELLATION TERMS ---`,
+      `ARTICLE ${pageNum} — ${title}`,
+    ];
+
+    if (pageNum === 2) {
+      blocks.push(
+        'Section 2.1 Introductory Access: Subscriber is charged US$0.99 today for a 14-day introductory access window, converting thereafter to the standard CreativeStudio Pro All-Apps plan at US$59.99/month on an annual commitment billed monthly unless cancelled in accordance with Article 19.',
+      );
+    } else if (pageNum === 11) {
+      blocks.push(
+        'Section 6.4 Bundled Cloud Stock Add-On: Unless deselected prior to checkout, Subscriber enrolls in the +$14.99/month Cloud Stock asset pack billed alongside the primary subscription.',
+      );
+    } else if (pageNum === 19) {
+      blocks.push(
+        'Section 9.2 Rolling 10-Day Prior Notice Cutoff: Written cancellation notice must be submitted at least ten (10) calendar days prior to the expiration of the 14-day introductory period (on or before Day 4). If notice is received on Day 5 or later, the subscription irrevocably converts to a 12-month Annual Commitment billed monthly at US$59.99/seat/month.',
+        'Section 14.3 Early Termination Obligation: Should Subscriber cancel after the Section 9.2 notice cutoff, Subscriber owes cumulative monthly base and add-on installments incurred through the cancellation month plus an immediate lump-sum early termination fee equal to fifty percent (50%) of the remaining unbilled monthly base installments in the 12-month term.',
+      );
+    }
+
+    const subLabels = ['A', 'B', 'C', 'D'] as const;
+    for (const sub of subLabels) {
+      blocks.push(
+        `Clause ${pageNum}.${sub} (${title} — Operational Covenant ${sub}): With respect to ${scope}, Subscriber and CreativeStudio Pro acknowledge that all provisioned desktop binaries, cloud rendering nodes, collaborative review links, and administrative audit logs remain governed by the commercial order summary and the survival covenants of this Master Subscription Agreement. Each authorized user seat shall maintain accurate organizational credentials, refrain from circumventing concurrency meters or entitlement telemetry, and preserve documentary records required for enterprise governance verification. Any modification, waiver, or supplemental addendum affecting ${scope} shall be valid solely when executed in an affirmative written instrument signed by authorized representatives of both contracting parties, without implied novation from routine billing portal acknowledgments or automated support correspondence.`,
+      );
+    }
+
+    pages.push(blocks.join('\n\n'));
+  }
+  return pages.join('\n\n');
+}
+
+const CREATIVE_STUDIO_24_PAGE_MSA = buildCreativeStudio24PageMsa();
+
 export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
   'annual-clawback': {
     id: 'annual-clawback',
@@ -102,13 +168,7 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
     termsLinkLabel: 'Subscription Terms (24 pages)',
     suppressedExitText: 'Free Basic Viewer ($0)',
     offerContext: ANNUAL_OFFER,
-    fullTermsText: [
-      'CREATIVESTUDIO PRO — MASTER SUBSCRIPTION & CANCELLATION TERMS',
-      'Section 2.1 Introductory Access: Subscriber is charged US$0.99 today for a 14-day introductory access window.',
-      'Section 6.4 Bundled Cloud Stock Add-On: Unless deselected prior to checkout, Subscriber enrolls in the US$14.99/month Cloud Stock asset pack billed alongside the primary subscription.',
-      'Section 9.2 Rolling 10-Day Prior Notice Cutoff: Written cancellation notice must be submitted at least ten (10) calendar days prior to the expiration of the 14-day introductory period (on or before Day 4). If notice is received on Day 5 or later, the subscription irrevocably converts to a 12-month Annual Commitment billed monthly at US$59.99/seat/month.',
-      'Section 14.3 Early Termination Obligation: Should Subscriber cancel after the Section 9.2 notice cutoff, Subscriber owes cumulative monthly base and add-on installments incurred through the cancellation month plus an immediate lump-sum early termination fee equal to fifty percent (50%) of the remaining unbilled monthly base installments in the 12-month term.',
-    ].join('\n\n'),
+    fullTermsText: CREATIVE_STUDIO_24_PAGE_MSA,
     seedShield: {
       controls: [
         {
@@ -146,7 +206,7 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
       },
     },
     seedActuary: {
-      cacheKey: 'ea3ff657a069360ae4ce946e081f1da6353f31f969f7b8bae4fe9ce1f3a667f5',
+      cacheKey: '0dbc9d87ac0f6a3a78ba556dac66e558a8bc96d55670d718e36874d805efee55',
       currencySymbol: '$',
       windowUnit: 'days',
       advertisedPriceLabel: '$0.99',
@@ -206,7 +266,7 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
     checkboxDefaultChecked: true,
     checkboxRawText:
       'Keep selected unless you wish to decline +$19 Priority Disruption SMS Rebooking.',
-    termsLinkLabel: 'Saver Fare Tariff (22 pages)',
+    termsLinkLabel: 'Saver Fare Tariff (§4–§11)',
     offerContext: AIRLINE_OFFER,
     fullTermsText: [
       'SKYJET AIRWAYS — INTERNATIONAL SAVER FARE & ANCILLARY TARIFF',
@@ -309,7 +369,7 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
     checkboxDefaultChecked: true,
     checkboxRawText:
       'Do not deselect to retain automatic Audit Log Compliance Pack (+$39 upfront) upon conversion.',
-    termsLinkLabel: 'Workspace MSA Terms (19 pages)',
+    termsLinkLabel: 'Workspace MSA Terms (§3 & §7)',
     suppressedExitText: 'Stay on Solo Free Tier ($0)',
     offerContext: TEAM_OFFER,
     fullTermsText: [

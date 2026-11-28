@@ -178,6 +178,7 @@ const SidePanelBootstrap: React.FC = () => {
     const nextMode: HybridModePreference =
       modePref === 'prefer_on_device' ? 'only_on_device' : 'prefer_on_device';
     setModePref(nextMode);
+    void extHybridClient.warmupDeviceModel(nextMode);
     void scanActiveBrowserTab(nextMode);
   };
 

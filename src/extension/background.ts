@@ -61,14 +61,35 @@ export async function fetchCrossOriginTerms(url: string): Promise<TermsFetchResp
       }
     }
 
-    const rawHtml = new TextDecoder('utf-8').decode(rawBytes).slice(0, 90000);
+    if (rawBytes.byteLength > 10 * 1024 * 1024) {
+      return { ok: false, plainText: '' };
+    }
+    const rawHtml = new TextDecoder('utf-8').decode(rawBytes);
     const plainText = rawHtml
-      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-      .replace(/<[^>]+>/g, ' ')
+      .replace(/<!--[\s\S]*?(?:-->|$)/g, ' ')
+      .replace(/<script\b[^<>]*>[\s\S]*?(?:<\/script\s*>|$)/gi, ' ')
+      .replace(/<style\b[^<>]*>[\s\S]*?(?:<\/style\s*>|$)/gi, ' ')
+      .replace(/<svg\b[^<>]*>[\s\S]*?(?:<\/svg\s*>|$)/gi, ' ')
+      .replace(/<noscript\b[^<>]*>[\s\S]*?(?:<\/noscript\s*>|$)/gi, ' ')
+      .replace(/<[^<>]+>/g, ' ')
+      .replace(/&#x([0-9a-f]{1,6});/gi, (m, hex: string) => {
+        const cp = parseInt(hex, 16);
+        return cp >= 0x20 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+      })
+      .replace(/&#(\d{1,7});/g, (m, dec: string) => {
+        const cp = parseInt(dec, 10);
+        return cp >= 0x20 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+      })
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&sect;/gi, '§')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&amp;/gi, '&')
       .replace(/\s+/g, ' ')
       .trim()
-      .slice(0, 28000);
+      .slice(0, 160000);
     return {
       ok: plainText.length > 0,
       plainText,

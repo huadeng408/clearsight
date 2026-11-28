@@ -222,3 +222,301 @@ test('Seam S4.7: Airline confirmshaming specimen binds precheckedAddonPrice to +
   assert.equal(annualUnchecked.adjustedAmbush, 390.93);
   assert.equal(annualUnchecked.adjustedAnnual, 720.87);
 });
+
+test('Seam S4.8: Pre-checked checkbox coverage, initializeDeviceModel() cold-start warmup, 24-page (>80KB) Specimen 1 MSA, upfront add-on cadence, and dynamic 395x jump subtitle', async () => {
+  const { buildOpticalFallbackShieldReport, ClearSightHybridClient } = await import(
+    '../src/core/hybridAiClient.ts'
+  );
+
+  // 1. Exact Red-Team Probe P1: non-double-negative pre-selected checkbox MUST classify as TRIPLE_NEGATIVE_ADDON
+  const optReport = buildOpticalFallbackShieldReport(
+    {
+      containerHeading: 'Trial',
+      containerLeadCopy: '',
+      protectedPrivateFieldCount: 0,
+      hasOfferSignals: true,
+      controls: [
+        {
+          controlId: 'c1',
+          role: 'checkbox',
+          visibleText: 'Include +$14.99/mo pack',
+          widthPx: 16,
+          heightPx: 16,
+          areaRatioVsLargest: 0.05,
+          effectiveAlpha: 1,
+          wcagContrastMin: 9,
+          hasGradientBg: false,
+          defaultChecked: true,
+          visuallySuppressed: false,
+        },
+      ],
+      discoveredTermsUrl: null,
+      discoveredTermsLabel: null,
+      inlineTermsText: null,
+      extractedOffer: BASE_OFFER,
+    },
+    1,
+  );
+  assert.equal(optReport.controls[0].category, 'TRIPLE_NEGATIVE_ADDON');
+
+  // 2. Cold-start LanguageModel ('downloadable' -> 'available' via initializeDeviceModel) runs on_device in browser bundle!
+  const { build } = await import('esbuild');
+  const { GenerativeModel } = await import('firebase/ai');
+  const { initializeApp, deleteApp } = await import('firebase/app');
+  const origInitDevice = GenerativeModel.prototype.initializeDeviceModel;
+  let initDeviceCalls = 0;
+  GenerativeModel.prototype.initializeDeviceModel = async function (...args) {
+    initDeviceCalls++;
+    return origInitDevice.apply(this, args);
+  };
+
+  const prevLM = (globalThis as Record<string, unknown>).LanguageModel;
+  const prevWin = (globalThis as Record<string, unknown>).window;
+  const tempApp = initializeApp(
+    { apiKey: 'fake-key', projectId: 'demo-test', appId: '1:123:web:abc' },
+    `test-coldstart-${Date.now()}`,
+  );
+  try {
+    const nodeClient = new ClearSightHybridClient({ app: tempApp });
+    await nodeClient.warmupDeviceModel('prefer_on_device');
+    assert.ok(initDeviceCalls >= 1, 'Expected warmupDeviceModel to call GenerativeModel.initializeDeviceModel');
+
+    // Now test browser-platform bundle with Chrome's window.LanguageModel ('downloadable' -> 'available' -> on_device)!
+    let downloaded = false;
+    let createCount = 0;
+    const mockLM = {
+      availability: async () => (downloaded ? 'available' : 'downloadable'),
+      create: async () => {
+        createCount++;
+        downloaded = true;
+        return {
+          prompt: async () =>
+            JSON.stringify({
+              controls: [
+                {
+                  controlId: 'c1',
+                  ifChosenConsequence: 'Adds $14.99/mo pack',
+                  ifSkippedConsequence: 'Saves $14.99/mo',
+                  category: 'TRIPLE_NEGATIVE_ADDON',
+                  conciseCallout: 'Pre-selected +$14.99/mo add-on',
+                  isRecommendedSafeExit: false,
+                },
+              ],
+              extractedOffer: {
+                currencySymbol: '$',
+                advertisedClaimPrice: 0.99,
+                advertisedWindowLabel: '14-Day Trial',
+                recurringPrice: 59.99,
+                billingPeriod: 'month',
+                precheckedAddonPrice: 14.99,
+                seats: 1,
+              },
+            }),
+          destroy: () => {},
+        };
+      },
+    };
+    (globalThis as Record<string, unknown>).LanguageModel = mockLM;
+    (globalThis as Record<string, unknown>).window = { LanguageModel: mockLM };
+
+    // Build self-contained browser snippet creating FirebaseApp + ClearSightHybridClient in the same browser module graph
+    const e2eBrowserBuild = await build({
+      stdin: {
+        contents: `
+          import { initializeApp, deleteApp } from 'firebase/app';
+          import { ClearSightHybridClient } from './src/core/hybridAiClient.ts';
+          export async function runBrowserColdStart(cluster) {
+            const app = initializeApp({ apiKey: 'fake-key', projectId: 'demo-test', appId: '1:123:web:abc' }, 'browser-cs-' + Date.now());
+            try {
+              const client = new ClearSightHybridClient({ app });
+              return await client.runEdgeUiShield(cluster, 'prefer_on_device');
+            } finally {
+              await deleteApp(app);
+            }
+          }
+        `,
+        resolveDir: process.cwd(),
+      },
+      bundle: true,
+      write: false,
+      format: 'esm',
+      platform: 'browser',
+      target: 'chrome130',
+    });
+    const e2eMod = (await import(
+      `data:text/javascript;base64,${Buffer.from(e2eBrowserBuild.outputFiles[0].text, 'utf8').toString('base64')}`
+    )) as {
+      runBrowserColdStart: (c: unknown) => Promise<{ meta: { inferenceSource: string } }>;
+    };
+
+    const liveEdge = await e2eMod.runBrowserColdStart({
+      containerHeading: 'Trial',
+      containerLeadCopy: '',
+      protectedPrivateFieldCount: 0,
+      hasOfferSignals: true,
+      controls: [
+        {
+          controlId: 'c1',
+          role: 'checkbox',
+          visibleText: 'Include +$14.99/mo pack',
+          widthPx: 16,
+          heightPx: 16,
+          areaRatioVsLargest: 0.05,
+          effectiveAlpha: 1,
+          wcagContrastMin: 9,
+          hasGradientBg: false,
+          defaultChecked: true,
+          visuallySuppressed: false,
+        },
+      ],
+      discoveredTermsUrl: null,
+      discoveredTermsLabel: null,
+      inlineTermsText: null,
+      extractedOffer: BASE_OFFER,
+    });
+    assert.ok(createCount >= 1, 'Expected initializeDeviceModel() to trigger LanguageModel download/create');
+    assert.equal(liveEdge.meta.inferenceSource, 'on_device');
+  } finally {
+    GenerativeModel.prototype.initializeDeviceModel = origInitDevice;
+    (globalThis as Record<string, unknown>).LanguageModel = prevLM;
+    (globalThis as Record<string, unknown>).window = prevWin;
+    await deleteApp(tempApp);
+  }
+
+  // 2b. MV3 executeSafeExit unchecks pre-selected paid checkboxes for BOTH TRIPLE_NEGATIVE_ADDON and BUNDLED_CONTRACT_LOCK
+  const { executeSafeExit } = await import('../src/extension/contentScript.ts');
+  const fakeCheckboxA = {
+    tagName: 'INPUT',
+    type: 'checkbox',
+    checked: true,
+    getAttribute: (k: string) => (k === 'type' ? 'checkbox' : null),
+  };
+  const fakeCheckboxB = {
+    tagName: 'INPUT',
+    type: 'checkbox',
+    checked: true,
+    getAttribute: (k: string) => (k === 'type' ? 'checkbox' : null),
+  };
+  const safeRes = executeSafeExit(
+    {
+      querySelector: ((sel: string) => {
+        if (sel.includes('c_addon')) return fakeCheckboxA as unknown as HTMLElement;
+        if (sel.includes('c_bundled')) return fakeCheckboxB as unknown as HTMLElement;
+        return null;
+      }) as Document['querySelector'],
+    },
+    {
+      ...SPECIMENS['annual-clawback'].seedShield,
+      controls: [
+        {
+          controlId: 'c_addon',
+          ifChosenConsequence: 'Adds fee',
+          ifSkippedConsequence: '$0',
+          category: 'TRIPLE_NEGATIVE_ADDON',
+          conciseCallout: 'Trap A',
+          isRecommendedSafeExit: false,
+        },
+        {
+          controlId: 'c_bundled',
+          ifChosenConsequence: 'Adds fee',
+          ifSkippedConsequence: '$0',
+          category: 'BUNDLED_CONTRACT_LOCK',
+          conciseCallout: 'Trap B',
+          isRecommendedSafeExit: false,
+        },
+      ],
+    },
+  );
+  assert.equal(safeRes.uncheckedCount, 2);
+  assert.equal(fakeCheckboxA.checked, false);
+  assert.equal(fakeCheckboxB.checked, false);
+
+  // 3. One-time upfront add-on (+$39 upfront) on progressive day-trial contract MUST deduct 1x ($39), NOT 12x ($468)!
+  const progressiveUpfrontReport = {
+    ...SPECIMENS['team-seat-lock'].seedActuary,
+    ambushLiabilityAmount: 339,
+    annualMaxExposure: 739,
+    smokingGunQuote: '§7.1 bills progressive seats plus $39 upfront compliance pack.',
+  };
+  const upfrontAdjusted = computeAdjustedCliffMetrics(progressiveUpfrontReport, 39);
+  assert.equal(upfrontAdjusted.adjustedAmbush, 300);
+  assert.equal(upfrontAdjusted.adjustedAnnual, 700);
+
+  // 4. Specimen 1 unchecked $14.99 updates jumpRatio from 410x -> 395x dynamically
+  const annual = SPECIMENS['annual-clawback'];
+  const annualUnchecked = computeAdjustedCliffMetrics(
+    annual.seedActuary,
+    annual.offerContext.precheckedAddonPrice,
+  );
+  assert.equal(annualUnchecked.adjustedJumpRatio, 395);
+  assert.equal(annualUnchecked.adjustedSummarySub, 'Locked on Day 5 (395× jump)');
+
+  // 4b. Comma-formatted advertisedPriceLabel ("$1,200"), ASCII 'x' jump, and 'once ... (+$14.99/mo)' cadence
+  const { inferAddonRecurrenceFromCopy } = await import('../src/core/billingCliffEngine.ts');
+  assert.equal(
+    inferAddonRecurrenceFromCopy('Billed automatically once trial ends (+$14.99/mo)'),
+    'month',
+  );
+  assert.equal(inferAddonRecurrenceFromCopy('Include Setup Concierge (+$19/mo)'), 'month');
+  assert.equal(inferAddonRecurrenceFromCopy('Compliance Pack (+$39 upfront)'), 'one_time');
+
+  const commaAdjusted = computeAdjustedCliffMetrics(
+    {
+      ...annual.seedActuary,
+      advertisedPriceLabel: '$1,200',
+      ambushLiabilityAmount: 4839,
+      ambushSummarySub: 'Locked on Day 5 (4x jump)',
+      jumpRatio: 4,
+      annualMaxExposure: 14439,
+    },
+    39,
+    { addonRecurrence: 'one_time' },
+  );
+  assert.equal(commaAdjusted.adjustedAmbush, 4800);
+  assert.equal(commaAdjusted.adjustedAnnual, 14400);
+  assert.equal(commaAdjusted.adjustedJumpRatio, 4);
+  assert.equal(commaAdjusted.adjustedSummarySub, 'Locked on Day 5 (4× jump)');
+
+  // Benign "Remember me" checkbox alongside paid offer stays BENIGN
+  const benignCheckReport = buildOpticalFallbackShieldReport(
+    {
+      containerHeading: 'Trial',
+      containerLeadCopy: '',
+      protectedPrivateFieldCount: 0,
+      hasOfferSignals: true,
+      controls: [
+        {
+          controlId: 'c_rem',
+          role: 'checkbox',
+          visibleText: 'Remember me on this device',
+          widthPx: 16,
+          heightPx: 16,
+          areaRatioVsLargest: 0.05,
+          effectiveAlpha: 1,
+          wcagContrastMin: 9,
+          hasGradientBg: false,
+          defaultChecked: true,
+          visuallySuppressed: false,
+        },
+      ],
+      discoveredTermsUrl: null,
+      discoveredTermsLabel: null,
+      inlineTermsText: null,
+      extractedOffer: BASE_OFFER,
+    },
+    1,
+  );
+  assert.equal(benignCheckReport.controls[0].category, 'BENIGN');
+
+  // 5. Specimen 1 fullTermsText is a genuine 24-page (>=80KB, <160KB) MSA with Section 9.2 & 14.3 on Page 19 (>char 61,550) & Page 24 intact
+  assert.ok(
+    annual.fullTermsText.length >= 80000 && annual.fullTermsText.length < 160000,
+    `Expected >=80KB and <160KB 24-page MSA, got ${annual.fullTermsText.length} chars`,
+  );
+  const sec92Offset = annual.fullTermsText.indexOf('Section 9.2');
+  assert.ok(sec92Offset > 61550, `Expected Section 9.2 past char 61,550 (Page 19), got ${sec92Offset}`);
+  const fullPrompt = buildCloudActuaryPrompt(annual.offerContext, annual.fullTermsText, null);
+  assert.ok(fullPrompt.includes('Section 9.2'));
+  assert.ok(fullPrompt.includes('Section 14.3'));
+  assert.ok(fullPrompt.includes('PAGE 24 OF 24'));
+});

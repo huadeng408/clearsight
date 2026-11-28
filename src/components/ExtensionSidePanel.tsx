@@ -35,7 +35,13 @@ export const ExtensionSidePanel: React.FC<ExtensionSidePanelProps> = ({
   onTakeSafeExit,
 }) => {
   const safeControl = shield?.controls.find((c) => c.isRecommendedSafeExit) ?? null;
-  const trapCheck = shield?.controls.find((c) => c.category === 'TRIPLE_NEGATIVE_ADDON') ?? null;
+  const trapCheck =
+    shield?.controls.find(
+      (c) =>
+        c.category === 'TRIPLE_NEGATIVE_ADDON' ||
+        (c.category === 'BUNDLED_CONTRACT_LOCK' &&
+          /\b(checked|pre-selected|decoded|checkbox|add-?on|pack)\b/i.test(c.conciseCallout)),
+    ) ?? null;
 
   const validActuary =
     actuary && !actuary.noContractFound && actuary.ambushLiabilityAmount > 0 ? actuary : null;

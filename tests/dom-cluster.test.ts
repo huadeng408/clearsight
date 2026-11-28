@@ -127,6 +127,7 @@ class MockEl {
       return !['checkbox', 'radio', 'submit', 'button'].includes(t);
     }
     if (s === '[contenteditable="true"]') return this.attrs.get('contenteditable') === 'true';
+    if (s === '[contenteditable]') return this.attrs.has('contenteditable');
     return this.tagName === s.toUpperCase();
   }
 
@@ -247,4 +248,155 @@ test('Seam S3.4b: Runtime DOM tree scan prioritizes high-z-index modal, excludes
   assert.equal(snapshot.controls[1].visuallySuppressed, true);
   assert.equal(snapshot.extractedOffer.introPrice, 0.99);
   assert.equal(snapshot.extractedOffer.recurringPrice, 59.99);
+});
+
+test('Seam S3.4c: Isolates sibling/nested [contenteditable] PII from unwrapped checkboxes (via label[for] / safe sibling) and retains >=80KB 24-page inline terms', () => {
+  const editableAddress = new MockEl({
+    tagName: 'div',
+    text: 'Alex Rivera, 742 Evergreen Terrace, Apt 4B',
+    attrs: { contenteditable: 'true' },
+    rect: { width: 320, height: 36 },
+  });
+
+  const checkboxWithFor = new MockEl({
+    tagName: 'input',
+    id: 'addon-pack-check',
+    attrs: { id: 'addon-pack-check', type: 'checkbox' },
+    checked: true,
+    rect: { width: 16, height: 16 },
+  });
+
+  const labelForCheck = new MockEl({
+    tagName: 'label',
+    text: 'Include +$14.99/mo Cloud Stock pack',
+    attrs: { for: 'addon-pack-check' },
+    rect: { width: 240, height: 22 },
+  });
+
+  const bareUnwrappedCheck = new MockEl({
+    tagName: 'input',
+    attrs: { type: 'checkbox' },
+    checked: true,
+    rect: { width: 16, height: 16 },
+  });
+
+  const wrappingLabelWithEditable = new MockEl({
+    tagName: 'label',
+    rect: { width: 280, height: 26 },
+    children: [
+      new MockEl({
+        tagName: 'input',
+        attrs: { type: 'checkbox' },
+        checked: true,
+        rect: { width: 16, height: 16 },
+      }),
+      new MockEl({
+        tagName: 'span',
+        text: 'Priority Support (+$9/mo)',
+      }),
+      new MockEl({
+        tagName: 'span',
+        text: 'Private Note: Passport Z998877',
+        attrs: { contenteditable: 'true' },
+      }),
+    ],
+  });
+
+  // Parent wrapper whose innerText concatenates child texts like a real browser HTMLElement
+  const formRow = new MockEl({
+    tagName: 'div',
+    text: 'Alex Rivera, 742 Evergreen Terrace, Apt 4B Include +$14.99/mo Cloud Stock pack',
+    rect: { width: 460, height: 140 },
+    children: [editableAddress, checkboxWithFor, labelForCheck, bareUnwrappedCheck, wrappingLabelWithEditable],
+  });
+
+  const page1To18 = 'Standard SaaS governance boilerplate clause. '.repeat(1420); // ~63,900 chars
+  const page19 = 'PAGE 19 OF 24 — Section 9.2 10-day prior notice cutoff. Section 14.3 50% early termination fee. ';
+  const page20To24 = 'General dispute resolution and venue provisions. '.repeat(420);
+  const long24PageTerms = `${page1To18}${page19}${page20To24}`;
+  assert.ok(long24PageTerms.indexOf('Section 9.2') > 61550);
+
+  const container = new MockEl({
+    tagName: 'section',
+    rect: { width: 520, height: 480 },
+    children: [
+      new MockEl({ tagName: 'h2', text: 'Start 14-Day Trial for $0.99 today' }),
+      new MockEl({ tagName: 'p', text: 'Then US$59.99/mo billed monthly.' }),
+      formRow,
+      new MockEl({
+        tagName: 'button',
+        text: 'Start $0.99 Trial',
+        rect: { width: 420, height: 48 },
+      }),
+      new MockEl({
+        tagName: 'div',
+        text: long24PageTerms,
+        attrs: { 'data-terms-body': 'true' },
+      }),
+    ],
+  });
+
+  const snapshot = scanDecisionCluster(container as unknown as HTMLElement);
+  assert.ok(snapshot.protectedPrivateFieldCount >= 2);
+
+  const serializedControls = JSON.stringify(snapshot.controls);
+  assert.ok(!serializedControls.includes('Alex Rivera'), 'Leaked sibling [contenteditable] name!');
+  assert.ok(!serializedControls.includes('Evergreen'), 'Leaked sibling [contenteditable] address!');
+  assert.ok(!serializedControls.includes('Z998877'), 'Leaked nested [contenteditable] note!');
+
+  const checkVerdicts = snapshot.controls.filter((c) => c.role === 'checkbox');
+  assert.equal(checkVerdicts.length, 3);
+  assert.equal(checkVerdicts[0].visibleText, 'Include +$14.99/mo Cloud Stock pack');
+  assert.equal(checkVerdicts[1].visibleText, 'Optional add-on');
+  assert.equal(checkVerdicts[2].visibleText, 'Priority Support (+$9/mo)');
+
+  assert.ok(snapshot.inlineTermsText && snapshot.inlineTermsText.length > 80000);
+  assert.ok(snapshot.inlineTermsText?.includes('Section 9.2 10-day prior notice cutoff'));
+
+  // Atomic recipient chip (<span contenteditable="false"><button>Remove Alex Rivera</button></span>)
+  // and child <p> inside [contenteditable="true"] MUST NEVER leak into heading, lead copy, or controls!
+  const chipContainer = new MockEl({
+    tagName: 'section',
+    rect: { width: 480, height: 300 },
+    children: [
+      new MockEl({
+        tagName: 'div',
+        attrs: { contenteditable: 'true' },
+        rect: { width: 400, height: 80 },
+        children: [
+          new MockEl({ tagName: 'p', text: 'Alex Rivera Private Address' }),
+          new MockEl({
+            tagName: 'span',
+            attrs: { contenteditable: 'false' },
+            children: [
+              new MockEl({
+                tagName: 'button',
+                text: 'Remove Alex Rivera',
+                rect: { width: 120, height: 28 },
+              }),
+            ],
+          }),
+        ],
+      }),
+      new MockEl({ tagName: 'h2', text: 'Start 14-Day Trial for $0.99 today' }),
+      new MockEl({ tagName: 'p', text: 'Subscriber is charged US$0.99 today, then US$59.99/mo.' }),
+      new MockEl({
+        tagName: 'div',
+        attrs: { contenteditable: 'false' },
+        children: [
+          new MockEl({
+            tagName: 'button',
+            text: 'Start $0.99 Trial',
+            rect: { width: 320, height: 46 },
+          }),
+        ],
+      }),
+    ],
+  });
+  const chipSnap = scanDecisionCluster(chipContainer as unknown as HTMLElement);
+  const chipDump = JSON.stringify(chipSnap);
+  assert.ok(!chipDump.includes('Alex Rivera'), 'Leaked nested chip inside [contenteditable="true"]!');
+  assert.equal(chipSnap.controls.length, 1);
+  assert.equal(chipSnap.controls[0].visibleText, 'Start $0.99 Trial');
+  assert.equal(chipSnap.extractedOffer.introPrice, 0.99);
 });

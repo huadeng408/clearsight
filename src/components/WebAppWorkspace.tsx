@@ -3,7 +3,10 @@ import { ArrowRight, Check, Eye, FileText, Lock, RefreshCw, ShieldCheck, Upload,
 import { SPECIMENS, specimenToClusterSnapshot, type SpecimenDefinition } from '../core/specimens.ts';
 import { webHybridClient } from '../core/firebaseWebRuntime.ts';
 import { extractOfferPricingFromCopy, scanDecisionCluster } from '../core/domClusterResolver.ts';
-import { createUnassumedOfferContext } from '../core/billingCliffEngine.ts';
+import {
+  createUnassumedOfferContext,
+  inferAddonRecurrenceFromCopy,
+} from '../core/billingCliffEngine.ts';
 import {
   fetchAndScrubRemotePdfAirlock,
   inspectAndScrubPdfPayload,
@@ -111,6 +114,7 @@ export const WebAppWorkspace: React.FC = () => {
     setIsRunningLive(true);
     setLiveError(null);
     setXrayActive(true);
+    void webHybridClient.warmupDeviceModel(modePref);
     try {
       if (isCustomAudit) {
         if (modePref !== 'only_on_device') {
@@ -178,6 +182,7 @@ export const WebAppWorkspace: React.FC = () => {
     setIsRunningLive(true);
     setLiveError(null);
     setXrayActive(true);
+    void webHybridClient.warmupDeviceModel(modePref);
     try {
       const isUrl = /^https?:\/\/\S+$/i.test(trimmed);
       const isRemotePdfUrl = isUrl && isPdfExternalUrl(trimmed);
@@ -316,7 +321,13 @@ export const WebAppWorkspace: React.FC = () => {
   const primaryVerdict = shieldReport.controls[0];
   const secondVerdict = shieldReport.controls[1];
   const checkboxVerdict =
-    shieldReport.controls.find((c) => c.category === 'TRIPLE_NEGATIVE_ADDON') ?? secondVerdict;
+    shieldReport.controls.find(
+      (c, idx) => c.category === 'TRIPLE_NEGATIVE_ADDON' || (c.category === 'BUNDLED_CONTRACT_LOCK' && idx > 0),
+    ) ?? secondVerdict;
+  const activeAddonRecurrence = inferAddonRecurrenceFromCopy(
+    currentSpec.checkboxRawText,
+    activeOffer.billingPeriod,
+  );
 
   return (
     <div className="cs-web-shell">
@@ -351,9 +362,12 @@ export const WebAppWorkspace: React.FC = () => {
           <button
             type="button"
             className={`cs-ghost-btn ${modePref === 'only_on_device' ? 'jade-outline' : ''}`}
-            onClick={() =>
-              setModePref((prev) => (prev === 'prefer_on_device' ? 'only_on_device' : 'prefer_on_device'))
-            }
+            onClick={() => {
+              const nextMode: HybridModePreference =
+                modePref === 'prefer_on_device' ? 'only_on_device' : 'prefer_on_device';
+              setModePref(nextMode);
+              void webHybridClient.warmupDeviceModel(nextMode);
+            }}
           >
             <Lock size={14} />
             <span>{modePref === 'prefer_on_device' ? 'Hybrid Mode' : 'Strict Air-Gap'}</span>
@@ -679,6 +693,8 @@ export const WebAppWorkspace: React.FC = () => {
             <TruthGapCliffHero
               report={actuaryReport}
               addonRemovedSavings={addonRemovedSavings}
+              billingPeriod={activeOffer.billingPeriod}
+              addonRecurrence={activeAddonRecurrence}
               onOpenProofModal={() => setShowProofModal(true)}
             />
           )}

@@ -791,3 +791,115 @@ test('Seam S3.13: Preserves ISO 32000-1 §7.3.4.2 unescaped balanced parentheses
   assert.ok(audit.scrubbedExtractedText.includes('fifty percent (50%)'));
   assert.ok(!audit.scrubbedExtractedText.includes('alex@studio.org'));
 });
+
+test('Seam S3.14: Blocks TJ -150/-400 kerning PII splits, blocks spaced PII in assertZeroPiiEgress, preserves >=80KB 24-page PDFs & strips >90KB <style> blocks in MV3 fetchCrossOriginTerms', async () => {
+  // 1. Exact Red-Team Probe P2: WinAnsiEncoding TJ with -150 kerning splits inside email and SSN
+  const s =
+    'BT /F1 11 Tf 50 750 Td (MASTER SUBSCRIPTION AGREEMENT TERMS) Tj 0 -20 Td [(Subscriber: )-150(alex.rivera)-150(@studio.org)-150( SSN: 123)-150(-45-6789)] TJ ET';
+  const rawPdf =
+    '%PDF-1.4\n1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n3 0 obj<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>endobj\n4 0 obj<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>endobj\n5 0 obj<< /Length ' +
+    s.length +
+    ' >>\nstream\n' +
+    s +
+    '\nendstream\nendobj\n%%EOF';
+
+  const probeAudit = inspectAndScrubPdfPayload(Buffer.from(rawPdf, 'latin1').toString('base64'));
+  assert.equal(probeAudit.redactionCount, 2);
+  assert.ok(!probeAudit.scrubbedExtractedText.includes('alex.rivera'));
+  assert.ok(!probeAudit.scrubbedExtractedText.includes('studio.org'));
+  assert.ok(!probeAudit.scrubbedExtractedText.includes('123-45-6789'));
+  assert.ok(!probeAudit.scrubbedExtractedText.includes('45-6789'));
+
+  // 2. Spaced email/SSN variants MUST be caught by assertZeroPiiEgress (Fail-Closed) and scrubPersonalIdentifiers
+  assert.throws(
+    () => assertZeroPiiEgress('Subscriber: alex.rivera @studio.org SSN: 123 -45-6789'),
+    PiiAirlockEgressError,
+  );
+  const spacedScrub = scrubPersonalIdentifiers(
+    'Contact alex.rivera @ studio.org or SSN 123 - 45 - 6789.',
+  );
+  assert.equal(spacedScrub.redactionCount, 2);
+  assert.doesNotThrow(() =>
+    assertZeroPiiEgress(spacedScrub.sanitizedText, spacedScrub.redactedSpans),
+  );
+
+  // 3. 24-page (>82KB) FlateDecode PDF retains Page 19 clauses at char > 62,000 without 28KB truncation
+  const fillerPage = 'CreativeStudio Enterprise Cloud Governance Terms and Conditions. '.repeat(55); // ~3,575 chars/page
+  const streamChunks: string[] = [];
+  for (let p = 1; p <= 24; p++) {
+    const body =
+      p === 19
+        ? `PAGE 19 OF 24 Section 9.2 Rolling 10-Day Prior Notice Cutoff and Section 14.3 fifty percent (50%) early termination fee. ${fillerPage}`
+        : `PAGE ${p} OF 24 ${fillerPage}`;
+    streamChunks.push(`BT /F1 10 Tf (${body}) Tj ET`);
+  }
+  const longPdfB64 = buildRealFlatePdfBase64(streamChunks.join('\n'));
+  const longPdfAudit = inspectAndScrubPdfPayload(longPdfB64);
+  assert.ok(longPdfAudit.scrubbedExtractedText.length > 80000);
+  assert.ok(longPdfAudit.scrubbedExtractedText.indexOf('Section 9.2 Rolling 10-Day') > 61550);
+  assert.ok(longPdfAudit.scrubbedExtractedText.includes('Section 14.3 fifty percent (50%)'));
+
+  // 4. Exact Red-Team Probe P3: MV3 background.ts fetchCrossOriginTerms strips >92KB <style> BEFORE slicing
+  const { fetchCrossOriginTerms } = await import('../src/extension/background.ts');
+  const prevFetch = globalThis.fetch;
+  try {
+    const longBodyAfterCss =
+      'Clause preamble words. '.repeat(2800) +
+      'PAGE 19 Section 14.3 fee 50% early termination penalty.';
+    globalThis.fetch = (async () =>
+      new Response(
+        '<style>' + '.a{color:red}\n'.repeat(6600) + `</style><main>${longBodyAfterCss}</main>`,
+        { status: 200, headers: { 'content-type': 'text/html' } },
+      )) as typeof fetch;
+
+    const r = await fetchCrossOriginTerms('https://x.test/tos');
+    assert.equal(r.ok, true);
+    assert.equal(r.plainText.includes('.a{color:red}'), false);
+    assert.equal(r.plainText.includes('Section 14.3 fee 50%'), true);
+    assert.ok(r.plainText.length > 62000);
+
+    // Numeric HTML entity obfuscation (`alex&#64;studio.org`) + 100KB unclosed `<` ReDoS linear check
+    globalThis.fetch = (async () =>
+      new Response(
+        '<div>' + '<'.repeat(100000) + '</div><main>Clause Section 9.2 contact alex&#64;studio.org</main>',
+        { status: 200, headers: { 'content-type': 'text/html' } },
+      )) as typeof fetch;
+    const tHtml0 = performance.now();
+    const rEntity = await fetchCrossOriginTerms('https://x.test/entity');
+    assert.ok(performance.now() - tHtml0 < 250, 'HTML tag stripping exhibited quadratic ReDoS');
+    assert.ok(rEntity.plainText.includes('alex@studio.org'));
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+
+  // 5. Dot/connector-kerned (-350) TJ/Td emails, sk-proj_ split keys, sentence-end preservation, newline PII, and linear ReDoS
+  const dotKernStream =
+    'BT /F1 11 Tf (Master Subscription Terms Clause) Tj 0 -20 Td [(Subscriber: ) -350 (alex.) -350 (rivera) -350 (@studio.) -350 (org) -350 ( Alt: ) (ALEX.) -350 (RIVERA) -350 (@) -350 (MY-) -350 (STUDIO.) -350 (ORG) -350 ( Key: ) (sk-proj_) -350 (AbCdEfGhIjKlMnOpQrStUv1234)] TJ 0 -16 Td [(Contact alex@studio.org.) -350 (Section 14.3 applies.)] TJ ET';
+  const dotKernPdf = buildRealFlatePdfBase64(dotKernStream);
+  const dotKernAudit = inspectAndScrubPdfPayload(dotKernPdf);
+  assert.equal(dotKernAudit.redactionCount, 4);
+  assert.ok(!dotKernAudit.scrubbedExtractedText.toLowerCase().includes('rivera'));
+  assert.ok(!dotKernAudit.scrubbedExtractedText.includes('AbCdEfGhIjKlMnOpQrStUv1234'));
+  assert.ok(dotKernAudit.scrubbedExtractedText.includes('Section 14.3 applies.'));
+
+  const priceSentenceScrub = scrubPersonalIdentifiers(
+    'Recurring fee is $59.99. alex@studio.org agreed to Section 9.2. bob@studio.org owes $59.99.',
+  );
+  assert.equal(priceSentenceScrub.redactionCount, 2);
+  assert.ok(priceSentenceScrub.sanitizedText.includes('$59.99.'));
+  assert.ok(priceSentenceScrub.sanitizedText.includes('Section 9.2.'));
+
+  const newlineScrub = scrubPersonalIdentifiers(
+    'Subscriber: alex.rivera@\nstudio.org\nSSN: 123-\n45-6789\nPhone: +1(415) 890-2311',
+  );
+  assert.equal(newlineScrub.redactionCount, 3);
+  assert.ok(!newlineScrub.sanitizedText.includes('+1['));
+  assert.throws(
+    () => assertZeroPiiEgress('Subscriber: alex.rivera@\nstudio.org\nSSN: 123-\n45-6789'),
+    PiiAirlockEgressError,
+  );
+
+  const tRedos0 = performance.now();
+  scrubPersonalIdentifiers('a.'.repeat(40000));
+  assert.ok(performance.now() - tRedos0 < 250, 'EMAIL_RE exhibited quadratic ReDoS on dot leaders');
+});

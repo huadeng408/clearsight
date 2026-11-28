@@ -3,6 +3,7 @@
  * (SPEC-CLEARSIGHT-V2 §2.3 & §3.2).
  */
 import type {
+  BillingPeriod,
   CloudContractActuaryReport,
   OfferPricingContext,
   PostWindowStep,
@@ -31,20 +32,109 @@ export function createUnassumedOfferContext(): OfferPricingContext {
   };
 }
 
+export type AddonRecurrence = BillingPeriod | 'one_time';
+
+export function inferAddonRecurrenceFromCopy(
+  rawCopy: string,
+  fallbackPeriod: BillingPeriod = 'month',
+): AddonRecurrence {
+  if (/(?:\/\s*|\bper\s+)(mo(?:nth)?)\b|\bmonthly\b/i.test(rawCopy)) {
+    return 'month';
+  }
+  if (/(?:\/\s*|\bper\s+)(yr|year)\b|\bannually\b/i.test(rawCopy)) {
+    return 'year';
+  }
+  if (/(?:\/\s*|\bper\s+)(qtr|quarter)\b|\bquarterly\b/i.test(rawCopy)) {
+    return 'quarter';
+  }
+  if (/(?:\/\s*|\bper\s+)(wk|week)\b|\bweekly\b/i.test(rawCopy)) {
+    return 'week';
+  }
+  if (/\b(upfront|one[- ]time|flat\s+fee)\b/i.test(rawCopy) || /\+\s*[$€£¥]\s*\d/.test(rawCopy)) {
+    return 'one_time';
+  }
+  return fallbackPeriod;
+}
+
+function resolveAnnualAddonMultiplier(
+  report: CloudContractActuaryReport,
+  options?: { billingPeriod?: BillingPeriod; addonRecurrence?: AddonRecurrence },
+): number {
+  let recurrence: AddonRecurrence | undefined = options?.addonRecurrence;
+  if (!recurrence) {
+    const combinedEvidence = `${report.smokingGunQuote} ${report.ambushSummarySub} ${report.executedPythonScript}`;
+    if (/(?:\/\s*|\bper\s+)(yr|year)\b/i.test(combinedEvidence)) {
+      recurrence = 'year';
+    } else if (/(?:\/\s*|\bper\s+)(qtr|quarter)\b/i.test(combinedEvidence)) {
+      recurrence = 'quarter';
+    } else if (/(?:\/\s*|\bper\s+)(wk|week)\b/i.test(combinedEvidence)) {
+      recurrence = 'week';
+    } else if (/\b(upfront|one[- ]time|flat\s+fee)\b/i.test(combinedEvidence)) {
+      recurrence = 'one_time';
+    } else if (options?.billingPeriod) {
+      recurrence = options.billingPeriod;
+    } else {
+      recurrence = 'month';
+    }
+  }
+  switch (recurrence) {
+    case 'one_time':
+    case 'year':
+      return 1;
+    case 'quarter':
+      return 4;
+    case 'week':
+      return 52;
+    case 'month':
+    default:
+      return 12;
+  }
+}
+
+function computeAdjustedSummaryAndRatio(
+  report: CloudContractActuaryReport,
+  adjustedAmbush: number,
+  safeSavings: number,
+): { adjustedJumpRatio: number; adjustedSummarySub: string } {
+  if (safeSavings <= 0 || adjustedAmbush === report.ambushLiabilityAmount) {
+    return {
+      adjustedJumpRatio: report.jumpRatio,
+      adjustedSummarySub: report.ambushSummarySub,
+    };
+  }
+  const introMatch = report.advertisedPriceLabel.match(/(\d[\d,]*(?:\.\d+)?)/);
+  const parsedIntro = introMatch ? Number(introMatch[1].replace(/,/g, '')) : 0;
+  const denom = Math.max(0.01, Number.isFinite(parsedIntro) ? parsedIntro : 0);
+  const adjustedJumpRatio = Math.round(adjustedAmbush / denom);
+  const adjustedSummarySub = report.ambushSummarySub.replace(
+    /\b\d[\d,]*[×xX]\s*jump\b/,
+    `${adjustedJumpRatio}× jump`,
+  );
+  return { adjustedJumpRatio, adjustedSummarySub };
+}
+
 /**
- * Computes exact adjusted cliff and max-exposure liabilities when an optional pre-checked add-on
- * checkbox is deselected, distinguishing immediate recurring/upfront add-ons from deferred check-in
- * ancillaries (`windowUnit === 'hours'`, e.g. +$19 SMS fee above a $288 Hour-25 fare cliff).
+ * Computes exact adjusted cliff, max-exposure liabilities, and jump ratio when an optional
+ * pre-checked add-on checkbox is deselected, binding annual deductions strictly to actual
+ * add-on recurrence (`one_time`, `year`, `quarter`, `week`, `month`) or deferred `hours` windows.
  */
 export function computeAdjustedCliffMetrics(
   report: CloudContractActuaryReport,
   addonRemovedSavings = 0,
-): { adjustedAmbush: number; adjustedAnnual: number } {
+  options?: { billingPeriod?: BillingPeriod; addonRecurrence?: AddonRecurrence },
+): {
+  adjustedAmbush: number;
+  adjustedAnnual: number;
+  adjustedJumpRatio: number;
+  adjustedSummarySub: string;
+} {
   const safeSavings = Math.max(0, addonRemovedSavings);
   if (safeSavings <= 0) {
     return {
       adjustedAmbush: report.ambushLiabilityAmount,
       adjustedAnnual: report.annualMaxExposure,
+      adjustedJumpRatio: report.jumpRatio,
+      adjustedSummarySub: report.ambushSummarySub,
     };
   }
 
@@ -63,18 +153,29 @@ export function computeAdjustedCliffMetrics(
       adjustedAmbush,
       Number((report.annualMaxExposure - safeSavings).toFixed(2)),
     );
-    return { adjustedAmbush, adjustedAnnual };
+    const { adjustedJumpRatio, adjustedSummarySub } = computeAdjustedSummaryAndRatio(
+      report,
+      adjustedAmbush,
+      safeSavings,
+    );
+    return { adjustedAmbush, adjustedAnnual, adjustedJumpRatio, adjustedSummarySub };
   }
 
+  const annualMultiplier = resolveAnnualAddonMultiplier(report, options);
   const adjustedAmbush = Math.max(
     0,
     Number((report.ambushLiabilityAmount - safeSavings).toFixed(2)),
   );
   const adjustedAnnual = Math.max(
     adjustedAmbush,
-    Number((report.annualMaxExposure - safeSavings * 12).toFixed(2)),
+    Number((report.annualMaxExposure - safeSavings * annualMultiplier).toFixed(2)),
   );
-  return { adjustedAmbush, adjustedAnnual };
+  const { adjustedJumpRatio, adjustedSummarySub } = computeAdjustedSummaryAndRatio(
+    report,
+    adjustedAmbush,
+    safeSavings,
+  );
+  return { adjustedAmbush, adjustedAnnual, adjustedJumpRatio, adjustedSummarySub };
 }
 
 export function canonicalJson(value: unknown): string {
@@ -156,7 +257,7 @@ export function buildCloudActuaryPrompt(
     urlLine,
     offerInstruction,
     '',
-    `Public Terms:\n${sanitizedTermsText.slice(0, 32000)}`,
+    `Public Terms:\n${sanitizedTermsText.slice(0, 160000)}`,
   ].join('\n');
 }
 

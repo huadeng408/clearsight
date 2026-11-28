@@ -121,6 +121,11 @@ function renderTopLayerMarkers(): void {
     const rect = target.getBoundingClientRect();
     if (rect.width < 6 || rect.height < 6) continue;
 
+    const isCheckboxTarget =
+      target.tagName.toUpperCase() === 'INPUT' &&
+      ((target as HTMLInputElement).type || target.getAttribute('type') || '').toLowerCase() ===
+        'checkbox';
+
     if (verdict.isRecommendedSafeExit) {
       rememberInlineStyle(target);
       target.setAttribute('data-cs-ring', 'safe');
@@ -128,6 +133,15 @@ function renderTopLayerMarkers(): void {
       target.style.outline = '2.5px solid #0D7A5F';
       target.style.outlineOffset = '3px';
       topLayerHost.appendChild(makeBadge('Verified $0 Exit', rect.left, rect.top - 30, '#0D7A5F'));
+    } else if (
+      verdict.category === 'TRIPLE_NEGATIVE_ADDON' ||
+      (verdict.category === 'BUNDLED_CONTRACT_LOCK' && isCheckboxTarget)
+    ) {
+      const wrap = target.closest('label') ?? target;
+      rememberInlineStyle(wrap);
+      wrap.setAttribute('data-cs-ring', 'addon-trap');
+      wrap.style.outline = '1.5px solid #C8322B';
+      wrap.style.outlineOffset = '3px';
     } else if (verdict.category === 'BUNDLED_CONTRACT_LOCK') {
       rememberInlineStyle(target);
       target.setAttribute('data-cs-ring', 'trap');
@@ -137,12 +151,6 @@ function renderTopLayerMarkers(): void {
         ? `Locks ${latestActuary.currencySymbol}${latestActuary.ambushLiabilityAmount.toFixed(2)}`
         : verdict.conciseCallout;
       topLayerHost.appendChild(makeBadge(cliffTag, rect.right - 190, rect.top - 30, '#C8322B'));
-    } else if (verdict.category === 'TRIPLE_NEGATIVE_ADDON') {
-      const wrap = target.closest('label') ?? target;
-      rememberInlineStyle(wrap);
-      wrap.setAttribute('data-cs-ring', 'addon-trap');
-      wrap.style.outline = '1.5px solid #C8322B';
-      wrap.style.outlineOffset = '3px';
     }
   }
 
@@ -163,29 +171,39 @@ function performScan(): TabScanResponse {
   };
 }
 
-function executeSafeExit(): { ok: boolean; uncheckedCount: number } {
+export function executeSafeExit(
+  docRoot: Pick<Document, 'querySelector'> = document,
+  shieldOverride?: EdgeShieldReport | null,
+): { ok: boolean; uncheckedCount: number } {
   let uncheckedCount = 0;
-  if (latestShield) {
-    for (const v of latestShield.controls) {
-      const el = document.querySelector<HTMLElement>(`[data-cs-id="${v.controlId}"]`);
+  const activeShield = shieldOverride !== undefined ? shieldOverride : latestShield;
+  if (activeShield) {
+    for (const v of activeShield.controls) {
+      const el = docRoot.querySelector<HTMLElement>(`[data-cs-id="${v.controlId}"]`);
+      if (!el) continue;
+      const isCheck =
+        el.tagName.toUpperCase() === 'INPUT' &&
+        ((el as HTMLInputElement).type || el.getAttribute('type') || '').toLowerCase() ===
+          'checkbox';
       if (
-        v.category === 'TRIPLE_NEGATIVE_ADDON' &&
-        el instanceof HTMLInputElement &&
-        el.type === 'checkbox' &&
-        el.checked
+        (v.category === 'TRIPLE_NEGATIVE_ADDON' || v.category === 'BUNDLED_CONTRACT_LOCK') &&
+        isCheck &&
+        (el as HTMLInputElement).checked
       ) {
-        el.checked = false;
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
+        (el as HTMLInputElement).checked = false;
+        if (typeof Event === 'function' && typeof el.dispatchEvent === 'function') {
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        }
         uncheckedCount++;
       }
     }
-    const safeItem = latestShield.controls.find((c) => c.isRecommendedSafeExit);
+    const safeItem = activeShield.controls.find((c) => c.isRecommendedSafeExit);
     if (safeItem) {
-      const safeEl = document.querySelector<HTMLElement>(`[data-cs-id="${safeItem.controlId}"]`);
+      const safeEl = docRoot.querySelector<HTMLElement>(`[data-cs-id="${safeItem.controlId}"]`);
       if (safeEl) {
-        safeEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        safeEl.focus();
+        safeEl.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+        safeEl.focus?.();
       }
     }
   }

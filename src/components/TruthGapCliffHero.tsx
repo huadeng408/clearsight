@@ -1,11 +1,16 @@
 import React from 'react';
 import { ArrowRight, Check, ShieldCheck } from 'lucide-react';
-import { computeAdjustedCliffMetrics } from '../core/billingCliffEngine.ts';
-import type { CloudContractActuaryReport } from '../core/types.ts';
+import {
+  computeAdjustedCliffMetrics,
+  type AddonRecurrence,
+} from '../core/billingCliffEngine.ts';
+import type { BillingPeriod, CloudContractActuaryReport } from '../core/types.ts';
 
 interface TruthGapCliffHeroProps {
   report: CloudContractActuaryReport;
   addonRemovedSavings?: number;
+  billingPeriod?: BillingPeriod;
+  addonRecurrence?: AddonRecurrence;
   onOpenProofModal: () => void;
 }
 
@@ -20,6 +25,8 @@ function formatMoney(symbol: string, amount: number): string {
 export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
   report,
   addonRemovedSavings = 0,
+  billingPeriod,
+  addonRecurrence,
   onOpenProofModal,
 }) => {
   if (report.noContractFound || report.ambushLiabilityAmount <= 0) {
@@ -46,9 +53,10 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
     );
   }
 
-  const { adjustedAmbush, adjustedAnnual } = computeAdjustedCliffMetrics(
+  const { adjustedAmbush, adjustedAnnual, adjustedSummarySub } = computeAdjustedCliffMetrics(
     report,
     addonRemovedSavings,
+    { billingPeriod, addonRecurrence },
   );
 
   const isHourWindow = report.windowUnit === 'hours';
@@ -109,7 +117,7 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
           <div className="cs-reality-amount mono" data-testid="ambush-amount">
             {formatMoney(report.currencySymbol, adjustedAmbush)}
           </div>
-          <div className="cs-reality-sub">{report.ambushSummarySub}</div>
+          <div className="cs-reality-sub">{adjustedSummarySub}</div>
         </div>
       </div>
 
