@@ -23,6 +23,8 @@ export interface TabScanResponse {
 export interface TermsFetchResponse {
   ok: boolean;
   plainText: string;
+  isPdf?: boolean;
+  blockedByAirlock?: boolean;
 }
 
 export interface MinimalChromePort {

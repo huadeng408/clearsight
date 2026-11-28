@@ -50,7 +50,7 @@ npm ci
 # 2. (Optional for live cloud calls; unit tests & builds pass offline without keys)
 cp .env.example .env.local
 
-# 3. Run secret/hygiene guard, strict TypeScript check, 17 unit tests, Web build & MV3 Extension package
+# 3. Run secret/hygiene guard, strict TypeScript check, 21 unit tests, Web build & MV3 Extension package
 npm run ci
 ```
 

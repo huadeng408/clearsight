@@ -312,23 +312,38 @@ export function buildOpticalFallbackShieldReport(
 export interface HybridClientConfig {
   app: FirebaseApp | null;
   authUidProvider?: AuthUidProvider;
+  ensureAppCheck?: () => Promise<void>;
   modelResolver?: () => { primary: string; fallback: string };
 }
 
 export class ClearSightHybridClient {
-  private readonly ai: AI | null = null;
+  private readonly app: FirebaseApp | null;
+  private ai: AI | null = null;
+  private readonly ensureAppCheck?: () => Promise<void>;
   private readonly inFlightByKey = new Map<string, Promise<EdgeShieldReport>>();
   public readonly repository: FirestoreActuaryRepository;
   private readonly modelResolver: () => { primary: string; fallback: string };
 
   public constructor(config: HybridClientConfig) {
-    if (config.app) {
+    this.app = config.app;
+    this.ensureAppCheck = config.ensureAppCheck;
+    if (config.app && !config.ensureAppCheck) {
       this.ai = getAI(config.app, { backend: new GoogleAIBackend() });
     }
     this.repository = new FirestoreActuaryRepository(config.app, config.authUidProvider);
     this.modelResolver =
       config.modelResolver ??
       (() => ({ primary: 'gemini-3.5-flash-lite', fallback: 'gemini-3.8-flash' }));
+  }
+
+  private async resolveAi(): Promise<AI | null> {
+    if (this.ensureAppCheck) {
+      await this.ensureAppCheck();
+    }
+    if (!this.ai && this.app) {
+      this.ai = getAI(this.app, { backend: new GoogleAIBackend() });
+    }
+    return this.ai;
   }
 
   private buildEdgeOnDeviceParams() {
@@ -382,10 +397,11 @@ export class ClearSightHybridClient {
       const equalSizeCssBlind = hasEqualSizeConfirmshamingGeometry(cluster.controls);
       const onDeviceParams = this.buildEdgeOnDeviceParams();
 
-      if (this.ai) {
+      const ai = await this.resolveAi();
+      if (ai) {
         if (modePref === 'only_on_device') {
           try {
-            const strictLocalModel: GenerativeModel = getGenerativeModel(this.ai, {
+            const strictLocalModel: GenerativeModel = getGenerativeModel(ai, {
               mode: InferenceMode.ONLY_ON_DEVICE,
               onDeviceParams,
             });
@@ -415,7 +431,7 @@ export class ClearSightHybridClient {
           };
 
           try {
-            const hybridModel: GenerativeModel = getGenerativeModel(this.ai, {
+            const hybridModel: GenerativeModel = getGenerativeModel(ai, {
               mode: InferenceMode.PREFER_ON_DEVICE,
               onDeviceParams,
               inCloudParams,
@@ -430,7 +446,7 @@ export class ClearSightHybridClient {
           } catch {
             // Fulfill PREFER_ON_DEVICE fallback if Chrome's local createSession() threw InvalidStateError
             try {
-              const cloudFallbackModel: GenerativeModel = getGenerativeModel(this.ai, {
+              const cloudFallbackModel: GenerativeModel = getGenerativeModel(ai, {
                 mode: InferenceMode.ONLY_IN_CLOUD,
                 inCloudParams,
               });
@@ -516,12 +532,14 @@ export class ClearSightHybridClient {
       : combinedScrubbedTerms || safeExternalUrl || 'empty';
     const cacheKey = await computeCompositeActuaryKey(keyBasis, offer);
 
+    const ai = await this.resolveAi();
+
     if (!forceFreshCloud) {
       const cached = await this.repository.getCachedActuaryReport(cacheKey);
       if (cached) return cached;
     }
 
-    if (!this.ai) {
+    if (!ai) {
       throw new Error('Firebase AI Logic is not configured; check VITE_FIREBASE_* keys.');
     }
 
@@ -538,7 +556,7 @@ export class ClearSightHybridClient {
 
     const invokeWithModel = async (modelName: string): Promise<CloudContractActuaryReport> => {
       const t0 = performance.now();
-      const model = getGenerativeModel(this.ai!, {
+      const model = getGenerativeModel(ai, {
         mode: InferenceMode.ONLY_IN_CLOUD,
         inCloudParams: {
           model: modelName,

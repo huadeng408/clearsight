@@ -53,11 +53,11 @@ export function passesLuhnCheck(digitsOnly: string): boolean {
 }
 
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
-const SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/g;
-const CN_ID_RE = /\b\d{17}[\dXx]\b/g;
+const SSN_RE = /(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)/g;
+const CN_ID_RE = /(?<!\d)\d{17}[\dXx](?![0-9A-Za-z])/g;
 const MASKED_CARD_TAIL_RE =
   /(?:••••|\*{4}|xxxx)[\s-]*(?:••••|\*{4}|xxxx)?[\s-]*(?:••••|\*{4}|xxxx)?[\s-]*\d{4}\b/gi;
-const CANDIDATE_CARD_RE = /\b(?:\d[ -]*?){13,19}\b/g;
+const CANDIDATE_CARD_RE = /(?<!\d)(?:\d[ -]*?){13,19}(?!\d)/g;
 const PHONE_RE = /(?:\+\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/g;
 const SECRET_KEY_RE =
   /\b(?:sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{33}|ghp_[A-Za-z0-9]{20,})\b/g;
@@ -197,18 +197,76 @@ function inflatePdfStream(streamBytes: Uint8Array): Uint8Array | null {
   return null;
 }
 
+interface PdfDecodeState {
+  toUnicodeMap: Map<number, string>;
+  hasIdentityH: boolean;
+  sawUnmappedTwoByteGlyphs: boolean;
+}
+
+function decodeUtf16BeUnits(hexClean: string): string {
+  let out = '';
+  for (let i = 0; i + 3 < hexClean.length; i += 4) {
+    const code = parseInt(hexClean.slice(i, i + 4), 16);
+    if (code > 0 && code !== 0xfeff) {
+      out += String.fromCodePoint(code);
+    }
+  }
+  return out;
+}
+
+function parseToUnicodeCMap(cmapLatin: string, targetMap: Map<number, string>): void {
+  const bfcharRe = /beginbfchar([\s\S]*?)endbfchar/g;
+  let block: RegExpExecArray | null;
+  while ((block = bfcharRe.exec(cmapLatin)) !== null) {
+    const pairRe = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g;
+    let m: RegExpExecArray | null;
+    while ((m = pairRe.exec(block[1])) !== null) {
+      const srcCode = parseInt(m[1], 16);
+      const dstStr = m[2].length >= 4 ? decodeUtf16BeUnits(m[2]) : String.fromCharCode(parseInt(m[2], 16));
+      if (Number.isFinite(srcCode) && dstStr) {
+        targetMap.set(srcCode, dstStr);
+      }
+    }
+  }
+
+  const bfrangeRe = /beginbfrange([\s\S]*?)endbfrange/g;
+  while ((block = bfrangeRe.exec(cmapLatin)) !== null) {
+    const rangeLineRe =
+      /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[([\s\S]*?)\])/g;
+    let m: RegExpExecArray | null;
+    while ((m = rangeLineRe.exec(block[1])) !== null) {
+      const lo = parseInt(m[1], 16);
+      const hi = parseInt(m[2], 16);
+      if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi < lo || hi - lo > 4096) continue;
+      if (m[3] !== undefined) {
+        const baseTarget = parseInt(m[3], 16);
+        for (let code = lo; code <= hi; code++) {
+          const cp = baseTarget + (code - lo);
+          if (cp > 0) targetMap.set(code, String.fromCodePoint(cp));
+        }
+      } else if (m[4] !== undefined) {
+        const itemRe = /<([0-9A-Fa-f]+)>/g;
+        let item: RegExpExecArray | null;
+        let offset = 0;
+        while ((item = itemRe.exec(m[4])) !== null && lo + offset <= hi) {
+          const dst =
+            item[1].length >= 4
+              ? decodeUtf16BeUnits(item[1])
+              : String.fromCharCode(parseInt(item[1], 16));
+          if (dst) targetMap.set(lo + offset, dst);
+          offset++;
+        }
+      }
+    }
+  }
+}
+
 function decodePossibleUtf16Be(latin: string): string {
-  if (latin.length >= 2 && latin.charCodeAt(0) === 0xfe && latin.charCodeAt(1) === 0xff) {
+  // Strictly obey PDF 1.7 §7.9.2.2: UTF-16BE strings MUST start with explicit 0xFE 0xFF BOM.
+  // Never guess UTF-16BE on BOM-less 0x00XX bytes (which are 2-byte Identity-H CIDs/GIDs).
+  if (latin.length >= 4 && latin.charCodeAt(0) === 0xfe && latin.charCodeAt(1) === 0xff) {
     let utf = '';
     for (let i = 2; i + 1 < latin.length; i += 2) {
-      const code = (latin.charCodeAt(i) << 8) | latin.charCodeAt(i + 1);
-      if (code > 0) utf += String.fromCharCode(code);
-    }
-    return utf;
-  }
-  if (latin.length >= 6 && latin.charCodeAt(0) === 0x00 && latin.charCodeAt(2) === 0x00) {
-    let utf = '';
-    for (let i = 0; i + 1 < latin.length; i += 2) {
       const code = (latin.charCodeAt(i) << 8) | latin.charCodeAt(i + 1);
       if (code > 0) utf += String.fromCharCode(code);
     }
@@ -217,7 +275,26 @@ function decodePossibleUtf16Be(latin: string): string {
   return latin;
 }
 
-function decodePdfLiteralString(inner: string): string {
+function mapTwoByteCidBytes(bytes: Uint8Array, state: PdfDecodeState): string {
+  if (state.toUnicodeMap.size === 0) {
+    state.sawUnmappedTwoByteGlyphs = true;
+    return '';
+  }
+  let mapped = '';
+  for (let i = 0; i + 1 < bytes.length; i += 2) {
+    const cid = (bytes[i] << 8) | bytes[i + 1];
+    if (cid === 0) continue;
+    const ch = state.toUnicodeMap.get(cid);
+    if (ch === undefined) {
+      state.sawUnmappedTwoByteGlyphs = true;
+      return '';
+    }
+    mapped += ch;
+  }
+  return mapped;
+}
+
+function decodePdfLiteralString(inner: string, state: PdfDecodeState): string {
   let out = '';
   for (let i = 0; i < inner.length; i++) {
     const ch = inner[i];
@@ -243,71 +320,289 @@ function decodePdfLiteralString(inner: string): string {
       out += next;
     }
   }
-  return decodePossibleUtf16Be(out);
+  if (out.length >= 4 && out.charCodeAt(0) === 0xfe && out.charCodeAt(1) === 0xff) {
+    return decodePossibleUtf16Be(out);
+  }
+  if (out.includes('\x00') && out.length % 2 === 0) {
+    const rawBytes = new Uint8Array(out.length);
+    for (let i = 0; i < out.length; i++) {
+      rawBytes[i] = out.charCodeAt(i) & 0xff;
+    }
+    return mapTwoByteCidBytes(rawBytes, state);
+  }
+  return out;
 }
 
-function decodePdfHexToken(hexRaw: string): string {
+function decodePdfHexToken(hexRaw: string, state: PdfDecodeState): string {
   const clean = hexRaw.replace(/[^0-9A-Fa-f]/g, '');
   if (clean.length < 2) return '';
   const padded = clean.length % 2 === 1 ? clean + '0' : clean;
-  let bytesLatin = '';
-  for (let i = 0; i < padded.length; i += 2) {
-    bytesLatin += String.fromCharCode(parseInt(padded.slice(i, i + 2), 16));
+
+  // Explicit UTF-16BE BOM (<FEFF...>)
+  if (padded.length >= 8 && /^feff/i.test(padded)) {
+    return decodeUtf16BeUnits(padded.slice(4));
   }
-  return decodePossibleUtf16Be(bytesLatin);
+
+  const byteCount = padded.length / 2;
+  let hasNullByte = false;
+  const bytes = new Uint8Array(byteCount);
+  for (let i = 0; i < byteCount; i++) {
+    const b = parseInt(padded.slice(i * 2, i * 2 + 2), 16);
+    if (b === 0) hasNullByte = true;
+    bytes[i] = b;
+  }
+
+  // 2-byte CID / Identity-H glyph index stream (<00410042...> or /Identity-H font)
+  if ((hasNullByte || state.hasIdentityH) && byteCount % 2 === 0) {
+    return mapTwoByteCidBytes(bytes, state);
+  }
+
+  let bytesLatin = '';
+  for (let i = 0; i < byteCount; i++) {
+    bytesLatin += String.fromCharCode(bytes[i]);
+  }
+  return bytesLatin;
 }
 
 /**
- * Extracts text strictly from PDF page text-showing operators (`[...] TJ`, `(...) Tj`, `<...> Tj`, `'`, `"`),
- * stripping `[...] TJ` arrays BEFORE scanning standalone operators so kerning-split PII is never re-emitted!
+ * Upper-bound glyph advance across standard proportional & monospace PDF fonts (Helvetica / Courier),
+ * ensuring mid-token `Td`/`Tm` splits (`123-` + `45-6789`, `alex.rivera@ex` + `ample.com`) join seamlessly
+ * while multi-space column jumps still receive a word separator.
  */
-function extractPageTextOperators(contentLatin: string): string {
-  const chunks: string[] = [];
-  const tjArrayRe = /\[([\s\S]{1,4000}?)\]\s*TJ\b/g;
-
-  // Step 1: Decode kerning-adjusted `[...] TJ` arrays and strip them from the remaining buffer
-  const withoutTjArrays = contentLatin.replace(tjArrayRe, (_full, body: string) => {
-    const tokenRe = /\((?:\\[\s\S]|[^\\()])*\)|<([0-9A-Fa-f\s]+)>|(-?\d+(?:\.\d+)?)/g;
-    let line = '';
-    let tk: RegExpExecArray | null;
-    while ((tk = tokenRe.exec(body)) !== null) {
-      if (tk[0].startsWith('(')) {
-        line += decodePdfLiteralString(tk[0].slice(1, -1));
-      } else if (tk[1] !== undefined) {
-        line += decodePdfHexToken(tk[1]);
-      } else if (tk[2] !== undefined) {
-        const kern = Number(tk[2]);
-        if (kern <= -140) line += ' ';
-      }
-    }
-    if (line.trim()) chunks.push(line.trim());
-    return ' ';
-  });
-
-  // Step 2: Decode standalone text-showing operators `(...) Tj`, `(...) '`, `(...) "`, and `<...> Tj`
-  const singleLitOpRe = /\(((?:\\[\s\S]|[^\\()])*)\)\s*(?:Tj|'|")\b/g;
-  let m: RegExpExecArray | null;
-  while ((m = singleLitOpRe.exec(withoutTjArrays)) !== null) {
-    const dec = decodePdfLiteralString(m[1]).trim();
-    if (dec) chunks.push(dec);
+function estimateMaxTightPdfWidth(text: string, fontSize: number): number {
+  let emSum = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (".,:;!|iIl'".includes(ch)) emSum += 0.36;
+    else if ('rft()-'.includes(ch)) emSum += 0.44;
+    else if ('@mwMW%'.includes(ch)) emSum += 0.86;
+    else if (ch >= 'A' && ch <= 'Z') emSum += 0.7;
+    else if (ch >= '0' && ch <= '9') emSum += 0.6;
+    else if (ch === ' ') emSum += 0.32;
+    else emSum += 0.6;
   }
-
-  const hexOpRe = /<([0-9A-Fa-f\s]{4,})>\s*(?:Tj|'|")\b/g;
-  while ((m = hexOpRe.exec(withoutTjArrays)) !== null) {
-    const dec = decodePdfHexToken(m[1]).trim();
-    if (dec) chunks.push(dec);
-  }
-
-  return chunks.join(' ');
+  return emSum * fontSize;
 }
 
+/**
+ * Extracts text in exact PDF content-stream order across `BT`/`ET`, `Tf`, `Td`/`TD`, `Tm`, `T*`,
+ * `[...] TJ`, and `Tj`/`'`/`"`, stitching adjacent same-line `Tj` tokens (such as `(alex.rivera@) Tj 42 0 Td (example.com) Tj`)
+ * without inserting artificial spaces that would break PII scrubbing.
+ */
+function extractPageTextOperators(contentLatin: string, state: PdfDecodeState): string {
+  const opRe =
+    /\b(BT|ET)\b|\b(T\*)(?![A-Za-z0-9])|\/[^\s/<>[\]()]+?\s+(-?\d+(?:\.\d+)?)\s+Tf\b|(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+Tm\b|(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+T[dD]\b|\[([\s\S]{1,4000}?)\]\s*TJ\b|(?:\(((?:\\[\s\S]|[^\\()])*)\)|<([0-9A-Fa-f\s]+)>)\s*(Tj|'|")(?![A-Za-z])/g;
+
+  let out = '';
+  let tfSize = 10;
+  let tmScale = 1;
+  let lineX = 0;
+  let lineY = 0;
+  let curX = 0;
+  let curY = 0;
+  let lastSegmentTightEndX = 0;
+  let hasDrawnOnLine = false;
+  let movedHorizontally = false;
+  let pendingLineBreak = false;
+
+  const updatePositionOrLineBreak = (nextX: number, nextY: number, effSize: number) => {
+    if (hasDrawnOnLine && Math.abs(nextY - curY) > effSize * 0.35) {
+      pendingLineBreak = true;
+      movedHorizontally = false;
+    } else if (hasDrawnOnLine) {
+      movedHorizontally = true;
+    }
+    lineX = nextX;
+    lineY = nextY;
+    curX = nextX;
+    curY = nextY;
+  };
+
+  const appendSegment = (seg: string, extraKernAdvancePx = 0) => {
+    if (!seg) return;
+    const effSize = Math.max(4, tfSize * tmScale);
+    if (!out) {
+      out = seg;
+    } else if (pendingLineBreak || !hasDrawnOnLine) {
+      out += `\n${seg}`;
+    } else if (!movedHorizontally) {
+      out += seg;
+    } else {
+      const gapBeyondTightBound = curX - lastSegmentTightEndX;
+      const prevChar = out[out.length - 1] ?? '';
+      const nextChar = seg[0] ?? '';
+      const isEmailJoin = prevChar === '@' || nextChar === '@';
+      if (
+        isEmailJoin ||
+        (gapBeyondTightBound >= -effSize * 3 && gapBeyondTightBound <= effSize * 0.24) ||
+        /\s$/.test(out) ||
+        /^\s/.test(seg)
+      ) {
+        out += seg;
+      } else {
+        out += ` ${seg}`;
+      }
+    }
+    const tightWidth = estimateMaxTightPdfWidth(seg, effSize) + extraKernAdvancePx;
+    curX += tightWidth;
+    lastSegmentTightEndX = curX;
+    hasDrawnOnLine = true;
+    movedHorizontally = false;
+    pendingLineBreak = false;
+  };
+
+  let m: RegExpExecArray | null;
+  while ((m = opRe.exec(contentLatin)) !== null) {
+    if (m[1] === 'BT' || m[1] === 'ET') {
+      tmScale = 1;
+      lineX = 0;
+      lineY = 0;
+      curX = 0;
+      curY = 0;
+      if (hasDrawnOnLine) pendingLineBreak = true;
+      hasDrawnOnLine = false;
+      movedHorizontally = false;
+      continue;
+    }
+    if (m[2] === 'T*') {
+      pendingLineBreak = true;
+      movedHorizontally = false;
+      continue;
+    }
+    if (m[3] !== undefined) {
+      const parsed = Math.abs(Number(m[3]));
+      if (parsed > 0) tfSize = parsed;
+      continue;
+    }
+    if (m[4] !== undefined) {
+      const a = Number(m[4]);
+      const b = Number(m[5]);
+      const e = Number(m[8]);
+      const f = Number(m[9]);
+      const scale = Math.hypot(a, b);
+      if (scale > 0) tmScale = scale;
+      updatePositionOrLineBreak(e, f, Math.max(4, tfSize * tmScale));
+      continue;
+    }
+    if (m[10] !== undefined) {
+      const tx = Number(m[10]) * tmScale;
+      const ty = Number(m[11]) * tmScale;
+      updatePositionOrLineBreak(lineX + tx, lineY + ty, Math.max(4, tfSize * tmScale));
+      continue;
+    }
+    if (m[12] !== undefined) {
+      const body = m[12];
+      const effSize = Math.max(4, tfSize * tmScale);
+      const tokenRe = /\((?:\\[\s\S]|[^\\()])*\)|<([0-9A-Fa-f\s]+)>|(-?\d+(?:\.\d+)?)/g;
+      let line = '';
+      let kernAdvancePx = 0;
+      let tk: RegExpExecArray | null;
+      while ((tk = tokenRe.exec(body)) !== null) {
+        if (tk[0].startsWith('(')) {
+          line += decodePdfLiteralString(tk[0].slice(1, -1), state);
+        } else if (tk[1] !== undefined) {
+          line += decodePdfHexToken(tk[1], state);
+        } else if (tk[2] !== undefined) {
+          const kern = Number(tk[2]);
+          kernAdvancePx += (-kern / 1000) * effSize;
+          if (kern <= -140) {
+            line += ' ';
+            kernAdvancePx -= 0.32 * effSize;
+          }
+        }
+      }
+      if (line) {
+        appendSegment(line, kernAdvancePx);
+      }
+      continue;
+    }
+    if (m[15] !== undefined) {
+      const op = m[15];
+      if (op === "'" || op === '"') {
+        pendingLineBreak = true;
+        movedHorizontally = false;
+      }
+      const seg =
+        m[13] !== undefined
+          ? decodePdfLiteralString(m[13], state)
+          : m[14] !== undefined
+            ? decodePdfHexToken(m[14], state)
+            : '';
+      if (seg) {
+        appendSegment(seg);
+      }
+    }
+  }
+
+  return out.trim();
+}
+
+/**
+ * Isolates the complete outer `<< ... >>` stream dictionary right before `stream`,
+ * balancing nested `<< ... >>` sub-dictionaries while ignoring PDF `%` comments,
+ * `(...)` literal strings, and `<...>` hex strings per ISO 32000-1 §7.2.
+ */
 function isolateStreamDictionary(rawLatin: string, streamIndex: number): string {
-  const searchFloor = Math.max(0, streamIndex - 1024);
-  const windowSlice = rawLatin.slice(searchFloor, streamIndex);
-  const lastEndObj = windowSlice.lastIndexOf('endobj');
-  const afterPrevObj = lastEndObj >= 0 ? windowSlice.slice(lastEndObj + 6) : windowSlice;
-  const dictStart = afterPrevObj.lastIndexOf('<<');
-  return dictStart >= 0 ? afterPrevObj.slice(dictStart) : afterPrevObj;
+  const prevEndObj = rawLatin.lastIndexOf('endobj', streamIndex);
+  const afterPrevObj =
+    prevEndObj >= 0 ? rawLatin.slice(prevEndObj + 6, streamIndex) : rawLatin.slice(0, streamIndex);
+
+  let depth = 0;
+  let inParen = 0;
+  let inHexStr = false;
+  let currentOuterStart = -1;
+  let lastCompleteDict = '';
+
+  for (let i = 0; i < afterPrevObj.length; i++) {
+    const ch = afterPrevObj[i];
+    if (inParen > 0) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === '(') {
+        inParen++;
+      } else if (ch === ')') {
+        inParen--;
+      }
+      continue;
+    }
+    if (inHexStr) {
+      if (ch === '>') inHexStr = false;
+      continue;
+    }
+    if (ch === '%') {
+      while (i + 1 < afterPrevObj.length && afterPrevObj[i + 1] !== '\n' && afterPrevObj[i + 1] !== '\r') {
+        i++;
+      }
+      continue;
+    }
+    if (ch === '(') {
+      inParen = 1;
+      continue;
+    }
+    if (ch === '<') {
+      if (afterPrevObj[i + 1] === '<') {
+        if (depth === 0) currentOuterStart = i;
+        depth++;
+        i++;
+      } else {
+        inHexStr = true;
+      }
+      continue;
+    }
+    if (ch === '>' && afterPrevObj[i + 1] === '>' && depth > 0) {
+      depth--;
+      i++;
+      if (depth === 0 && currentOuterStart >= 0) {
+        lastCompleteDict = afterPrevObj.slice(currentOuterStart, i + 1);
+        currentOuterStart = -1;
+      }
+    }
+  }
+
+  if (lastCompleteDict) return lastCompleteDict;
+  if (currentOuterStart >= 0) return afterPrevObj.slice(currentOuterStart);
+  const firstOpen = afterPrevObj.indexOf('<<');
+  return firstOpen >= 0 ? afterPrevObj.slice(firstOpen) : afterPrevObj;
 }
 
 export interface PdfAirlockInspectionResult {
@@ -338,7 +633,12 @@ export function inspectAndScrubPdfPayload(pdfBase64NoPrefix: string): PdfAirlock
     );
   }
 
-  const extractedSegments: string[] = [];
+  const decodeState: PdfDecodeState = {
+    toUnicodeMap: new Map<number, string>(),
+    hasIdentityH: /\/Identity-H\b/.test(rawLatin),
+    sawUnmappedTwoByteGlyphs: false,
+  };
+  const candidateContentStreams: string[] = [];
   let decompressedStreamCount = 0;
 
   const streamMarkerRe = /stream(?:\r\n|\n|\r)/g;
@@ -352,13 +652,15 @@ export function inspectAndScrubPdfPayload(pdfBase64NoPrefix: string): PdfAirlock
 
     // Skip non-text binary/metadata streams (images, XMP XML metadata, XRef tables, font binaries)
     if (
-      /\/Subtype\s*\/(?:Image|XML)\b|\/Type\s*\/(?:Metadata|XRef|ObjStm|FontDescriptor)\b|\/Length1\b|\/DCTDecode\b|\/JPXDecode\b|\/JBIG2Decode\b|\/CCITTFaxDecode\b/.test(
+      /\/Subtype\s*\/(?:Image|XML)\b|\/Type\s*\/(?:Metadata|XRef|FontDescriptor)\b|\/Length1\b|\/DCTDecode\b|\/JPXDecode\b|\/JBIG2Decode\b|\/CCITTFaxDecode\b/.test(
         dict,
       )
     ) {
       streamMarkerRe.lastIndex = endIdx + 9;
       continue;
     }
+
+    const isObjStm = /\/Type\s*\/ObjStm\b/.test(dict);
 
     // Fail closed immediately if any candidate content stream uses an unsupported compression filter
     if (/\/(?:ASCII85Decode|A85|LZWDecode|LZW|RunLengthDecode|RL|Crypt)\b/.test(dict)) {
@@ -391,15 +693,42 @@ export function inspectAndScrubPdfPayload(pdfBase64NoPrefix: string): PdfAirlock
     }
 
     const decodedLatin = uint8ToLatin1(payload);
-    // Ignore ToUnicode CMap definition streams so CMap boilerplate keywords never count as contract text
-    if (!/begincmap\b|beginbfchar\b|beginbfrange\b/.test(decodedLatin)) {
-      const pageText = extractPageTextOperators(decodedLatin);
-      if (pageText) {
-        extractedSegments.push(pageText);
+    if (isObjStm) {
+      if (/\/Encrypt\b/.test(decodedLatin)) {
+        throw new PdfAirlockExtractionError(
+          'PDF Airlock blocked egress: encrypted PDF object stream cannot be audited locally (Fail-Closed).',
+        );
       }
+      if (/\/Identity-H\b/.test(decodedLatin)) {
+        decodeState.hasIdentityH = true;
+      }
+    } else if (/begincmap\b|beginbfchar\b|beginbfrange\b/.test(decodedLatin)) {
+      parseToUnicodeCMap(decodedLatin, decodeState.toUnicodeMap);
+    } else {
+      candidateContentStreams.push(decodedLatin);
     }
 
     streamMarkerRe.lastIndex = endIdx + 9;
+  }
+
+  if (decodeState.hasIdentityH && decodeState.toUnicodeMap.size === 0) {
+    throw new PdfAirlockExtractionError(
+      'PDF Airlock blocked egress: /Identity-H CID font lacks ToUnicode CMap (Fail-Closed).',
+    );
+  }
+
+  const extractedSegments: string[] = [];
+  for (const contentStream of candidateContentStreams) {
+    const pageText = extractPageTextOperators(contentStream, decodeState);
+    if (pageText) {
+      extractedSegments.push(pageText);
+    }
+  }
+
+  if (decodeState.sawUnmappedTwoByteGlyphs) {
+    throw new PdfAirlockExtractionError(
+      'PDF Airlock blocked egress: unmapped 2-byte glyph index stream cannot be decoded safely (Fail-Closed).',
+    );
   }
 
   const combinedRawText = extractedSegments.join('\n').replace(/\s+/g, ' ').trim();

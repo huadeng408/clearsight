@@ -135,3 +135,384 @@ test('Seam S3.6: Fails closed on /Encrypt, /LZWDecode, or realistic scanned PDFs
   ).toString('base64');
   assert.throws(() => inspectAndScrubPdfPayload(lzwPdf), PdfAirlockExtractionError);
 });
+
+test('Seam S3.7: Preserves outer stream dictionary across nested /DecodeParms << ... >> (blocks /LZWDecode and decodes PNG predictor)', () => {
+  const page2Flate = zlib.deflateSync(
+    Buffer.from('BT (Master Agreement Section 9.2 recurring fee $59.99/mo) Tj ET', 'latin1'),
+  );
+  const nestedLzwWithReadablePage2 = Buffer.concat([
+    Buffer.from(
+      '%PDF-1.7\n1 0 obj\n<< /Filter /LZWDecode /DecodeParms << /EarlyChange 1 >> /Length 28 >>\nstream\r\n1234567890123456789012345678\r\nendstream\nendobj\n',
+      'latin1',
+    ),
+    Buffer.from(`2 0 obj\n<< /Filter /FlateDecode /Length ${page2Flate.length} >>\nstream\r\n`, 'latin1'),
+    page2Flate,
+    Buffer.from('\r\nendstream\nendobj\n%%EOF\n', 'latin1'),
+  ]).toString('base64');
+
+  assert.throws(
+    () => inspectAndScrubPdfPayload(nestedLzwWithReadablePage2),
+    PdfAirlockExtractionError,
+  );
+
+  // PDF `% >>` comment inside /LZWDecode stream dict MUST NOT close outer `<<` early
+  const commentDictLzwBypassAttempt = Buffer.concat([
+    Buffer.from(
+      '%PDF-1.7\n1 0 obj\n<< % >>\n/Filter /LZWDecode /DecodeParms << /EarlyChange 1 >> /Length 28 >>\nstream\r\n1234567890123456789012345678\r\nendstream\nendobj\n',
+      'latin1',
+    ),
+    Buffer.from(`2 0 obj\n<< /Filter /FlateDecode /Length ${page2Flate.length} >>\nstream\r\n`, 'latin1'),
+    page2Flate,
+    Buffer.from('\r\nendstream\nendobj\n%%EOF\n', 'latin1'),
+  ]).toString('base64');
+  assert.throws(
+    () => inspectAndScrubPdfPayload(commentDictLzwBypassAttempt),
+    PdfAirlockExtractionError,
+  );
+
+  // PNG Sub predictor (filter byte 1 per row) with nested /DecodeParms << /Predictor 11 /Columns 24 >>
+  const plainStream = 'BT (User alex.rivera@studio.org agrees to Section 9.2 fee $59.99/mo) Tj ET  ';
+  const cols = 19; // 76 bytes = 4 rows * 19 cols
+  const rawBytes = Buffer.from(plainStream, 'latin1');
+  const pngPredicted = Buffer.alloc(4 * (cols + 1));
+  for (let r = 0; r < 4; r++) {
+    pngPredicted[r * (cols + 1)] = 1; // PNG Sub filter
+    for (let c = 0; c < cols; c++) {
+      const cur = rawBytes[r * cols + c];
+      const left = c >= 1 ? rawBytes[r * cols + c - 1] : 0;
+      pngPredicted[r * (cols + 1) + 1 + c] = (cur - left) & 0xff;
+    }
+  }
+  const flatePredicted = zlib.deflateSync(pngPredicted);
+  const nestedFlatePdf = Buffer.concat([
+    Buffer.from(
+      `%PDF-1.7\n1 0 obj\n<< /Filter /FlateDecode /DecodeParms << /Predictor 11 /Columns ${cols} >> /Length ${flatePredicted.length} >>\nstream\r\n`,
+      'latin1',
+    ),
+    flatePredicted,
+    Buffer.from('\r\nendstream\nendobj\n%%EOF\n', 'latin1'),
+  ]).toString('base64');
+
+  const decoded = inspectAndScrubPdfPayload(nestedFlatePdf);
+  assert.equal(decoded.redactionCount, 1);
+  assert.ok(!decoded.scrubbedExtractedText.includes('alex.rivera'));
+  assert.ok(decoded.scrubbedExtractedText.includes('Section 9.2'));
+});
+
+test('Seam S3.8: Rejects unmapped 2-byte Identity-H GID hex streams (no blind UTF-16BE), decodes valid ToUnicode CMaps, and scrubs cross-operator Td split emails', () => {
+  const unmappedGidPdf = buildRealFlatePdfBase64(
+    'BT [<004100420043> -200 <004400450046> -200 <004700480049> -200 <004A004B004C>] TJ ET',
+  );
+  assert.throws(() => inspectAndScrubPdfPayload(unmappedGidPdf), PdfAirlockExtractionError);
+
+  const identityHWithoutCmap = Buffer.from(
+    '%PDF-1.7\n1 0 obj << /Type /Font /Subtype /Type0 /Encoding /Identity-H >> endobj\n2 0 obj << /Length 58 >>\nstream\r\nBT (Master Agreement Section 9.2 fee $59.99/mo) Tj ET\r\nendstream\nendobj\n%%EOF',
+    'latin1',
+  ).toString('base64');
+  assert.throws(() => inspectAndScrubPdfPayload(identityHWithoutCmap), PdfAirlockExtractionError);
+
+  // Valid /Identity-H PDF WITH ToUnicode CMap mapping 0001..0006 -> "Terms " and literal PII
+  const cmapStream = zlib.deflateSync(
+    Buffer.from(
+      'begincmap\n4 beginbfchar\n<0001> <0054>\n<0002> <0065>\n<0003> <0072>\n<0004> <006D>\nendbfchar\n1 beginbfrange\n<0005> <0006> [<0073> <0020>]\nendbfrange\nendcmap',
+      'latin1',
+    ),
+  );
+  const cidContent = zlib.deflateSync(
+    Buffer.from(
+      'BT [<000100020003000400050006>] TJ (Section 9.2 annual clause fee $59.99 user bob@corp.io) Tj ET',
+      'latin1',
+    ),
+  );
+  const validCmapPdf = Buffer.concat([
+    Buffer.from(
+      `%PDF-1.7\n1 0 obj << /Type /Font /Subtype /Type0 /Encoding /Identity-H >> endobj\n2 0 obj << /Filter /FlateDecode /Length ${cmapStream.length} >>\nstream\r\n`,
+      'latin1',
+    ),
+    cmapStream,
+    Buffer.from(`\r\nendstream\nendobj\n3 0 obj << /Filter /FlateDecode /Length ${cidContent.length} >>\nstream\r\n`, 'latin1'),
+    cidContent,
+    Buffer.from('\r\nendstream\nendobj\n%%EOF\n', 'latin1'),
+  ]).toString('base64');
+  const cmapDecoded = inspectAndScrubPdfPayload(validCmapPdf);
+  assert.equal(cmapDecoded.redactionCount, 1);
+  assert.ok(cmapDecoded.scrubbedExtractedText.includes('Terms'));
+  assert.ok(!cmapDecoded.scrubbedExtractedText.includes('bob@corp.io'));
+
+  // Partial 1-entry CMap MUST STILL FAIL CLOSED when another stream contains unmapped 2-byte GIDs
+  const partialCmap = zlib.deflateSync(
+    Buffer.from('begincmap\n1 beginbfchar\n<0001> <0054>\nendbfchar\nendcmap', 'latin1'),
+  );
+  const unmappedGidWithText = zlib.deflateSync(
+    Buffer.from(
+      'BT [<004100420043> -200 <004400450046>] TJ (Master Agreement Section 9.2 fee $59.99) Tj ET',
+      'latin1',
+    ),
+  );
+  const partialCmapBypassPdf = Buffer.concat([
+    Buffer.from(`%PDF-1.7\n1 0 obj << /Filter /FlateDecode /Length ${partialCmap.length} >>\nstream\r\n`, 'latin1'),
+    partialCmap,
+    Buffer.from(`\r\nendstream\nendobj\n2 0 obj << /Filter /FlateDecode /Length ${unmappedGidWithText.length} >>\nstream\r\n`, 'latin1'),
+    unmappedGidWithText,
+    Buffer.from('\r\nendstream\nendobj\n%%EOF\n', 'latin1'),
+  ]).toString('base64');
+  assert.throws(() => inspectAndScrubPdfPayload(partialCmapBypassPdf), PdfAirlockExtractionError);
+
+  const crossOpEmailPdf = buildRealFlatePdfBase64(
+    [
+      'BT /F1 10 Tf',
+      '(Agreement Section 9.2 cancellation fee $59.99) Tj',
+      '0 -14 Td (alex.rivera@) Tj 42 0 Td (example.com) Tj',
+      '-42 -14 Td (corp.billing@ex) Tj 72 0 Td (ample.org) Tj',
+      '-72 -14 Td (123-) Tj 20 0 Td (45-6789) Tj',
+      'ET',
+    ].join('\n'),
+  );
+  const scrubbed = inspectAndScrubPdfPayload(crossOpEmailPdf);
+  assert.equal(scrubbed.redactionCount, 3);
+  assert.ok(!scrubbed.scrubbedExtractedText.includes('alex.rivera'));
+  assert.ok(!scrubbed.scrubbedExtractedText.includes('example.com'));
+  assert.ok(!scrubbed.scrubbedExtractedText.includes('corp.billing'));
+  assert.ok(!scrubbed.scrubbedExtractedText.includes('ample.org'));
+  assert.ok(!scrubbed.scrubbedExtractedText.includes('123-'));
+  assert.ok(!scrubbed.scrubbedExtractedText.includes('45-6789'));
+  assert.doesNotThrow(() =>
+    assertZeroPiiEgress(scrubbed.scrubbedExtractedText, scrubbed.redactedSpans),
+  );
+});
+
+test('Seam S3.9: MV3 background CLEARSIGHT_FETCH_TERMS_URL routes .pdf / %PDF- responses through Fail-Closed PDF Airlock', async () => {
+  let registeredListener:
+    | ((msg: unknown, sender: unknown, sendResponse: (r: unknown) => void) => boolean | void)
+    | null = null;
+
+  const prevChrome = (globalThis as Record<string, unknown>).chrome;
+  const prevFetch = globalThis.fetch;
+
+  try {
+    (globalThis as Record<string, unknown>).chrome = {
+      runtime: {
+        onMessage: {
+          addListener: (
+            cb: (msg: unknown, sender: unknown, sendResponse: (r: unknown) => void) => boolean | void,
+          ) => {
+            registeredListener = cb;
+          },
+        },
+      },
+    };
+
+    await import(`../src/extension/background.ts?probe=${Date.now()}`);
+    assert.ok(registeredListener, 'background.ts must register runtime.onMessage listener');
+
+    // Case 1: Scanned / undecodable %PDF-1.7 binary at external URL must FAIL CLOSED (ok: false, plainText: '')
+    const scannedPdfBytes = Buffer.from(
+      '%PDF-1.7\n1 0 obj << /Subtype /Image /Filter /DCTDecode /Length 4 >>\nstream\r\n\xff\xd8\xff\xd9\r\nendstream\nendobj\n%%EOF',
+      'latin1',
+    );
+    globalThis.fetch = (async () =>
+      new Response(scannedPdfBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'application/pdf' },
+      })) as typeof fetch;
+
+    const failClosedResp = await new Promise<{ ok: boolean; plainText: string }>((resolve) => {
+      registeredListener!(
+        { type: 'CLEARSIGHT_FETCH_TERMS_URL', url: 'https://merchant.example/scanned-terms.pdf' },
+        {},
+        (r) => resolve(r as { ok: boolean; plainText: string }),
+      );
+    });
+    assert.equal(failClosedResp.ok, false);
+    assert.equal(failClosedResp.plainText, '');
+
+    // Case 2: Valid /FlateDecode PDF at external URL must decompress & scrub PII locally with zero %PDF- leakage
+    const validPdfB64 = buildRealFlatePdfBase64(
+      'BT (Customer jane.doe@company.com bound by Section 9.2 early termination fee $59.99/mo) Tj ET',
+    );
+    globalThis.fetch = (async () =>
+      new Response(Buffer.from(validPdfB64, 'base64'), {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream' },
+      })) as typeof fetch;
+
+    const scrubbedPdfResp = await new Promise<{ ok: boolean; plainText: string }>((resolve) => {
+      registeredListener!(
+        { type: 'CLEARSIGHT_FETCH_TERMS_URL', url: 'https://merchant.example/legal-agreement' },
+        {},
+        (r) => resolve(r as { ok: boolean; plainText: string }),
+      );
+    });
+    assert.equal(scrubbedPdfResp.ok, true);
+    assert.ok(!scrubbedPdfResp.plainText.includes('%PDF-'));
+    assert.ok(!scrubbedPdfResp.plainText.includes('jane.doe'));
+    assert.ok(scrubbedPdfResp.plainText.includes('Section 9.2'));
+  } finally {
+    (globalThis as Record<string, unknown>).chrome = prevChrome;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('Seam S3.10: MV3 firebaseExtRuntime activates App Check from async chrome.storage.local under raw esbuild and before first inference', async () => {
+  const { createRequire } = await import('node:module');
+  const path = await import('node:path');
+  const req = createRequire(import.meta.url);
+  const esbuild = req('esbuild') as {
+    buildSync: (opts: Record<string, unknown>) => { outputFiles: Array<{ text: string }> };
+  };
+
+  // Use raw esbuild (where import.meta.env itself is undefined) to match the exact Red-Team P1 Probe
+  const built = esbuild.buildSync({
+    entryPoints: [path.resolve(process.cwd(), 'src/extension/firebaseExtRuntime.ts')],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    target: 'es2022',
+    define: {
+      'import.meta.env.VITE_FIREBASE_API_KEY': JSON.stringify('test-firebase-api-key'),
+      'import.meta.env.VITE_FIREBASE_AUTH_DOMAIN': JSON.stringify('test-proj.firebaseapp.com'),
+      'import.meta.env.VITE_FIREBASE_PROJECT_ID': JSON.stringify('test-proj'),
+      'import.meta.env.VITE_FIREBASE_STORAGE_BUCKET': JSON.stringify('test-proj.appspot.com'),
+      'import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID': JSON.stringify('123456'),
+      'import.meta.env.VITE_FIREBASE_APP_ID': JSON.stringify('1:123456:web:abcdef'),
+      'import.meta.env.VITE_APPCHECK_CUSTOM_ENDPOINT': JSON.stringify(''),
+    },
+  });
+
+  const code = built.outputFiles[0]?.text ?? '';
+  assert.ok(code.length > 100);
+
+  const prevChrome = (globalThis as Record<string, unknown>).chrome;
+  const prevFetch = globalThis.fetch;
+  const prevSetTimeout = globalThis.setTimeout;
+  const activeTimers: ReturnType<typeof setTimeout>[] = [];
+  const callSequence: string[] = [];
+  let capturedDebugToken = '';
+  let capturedGeminiAppCheckHeader = '';
+
+  try {
+    // Prevent Firebase App Check's 55-minute ProactiveRefresh timer from keeping node --test open
+    globalThis.setTimeout = ((cb: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      const handle = prevSetTimeout(cb, ms, ...args);
+      handle.unref?.();
+      activeTimers.push(handle);
+      return handle;
+    }) as typeof setTimeout;
+
+    (globalThis as Record<string, unknown>).chrome = {
+      storage: {
+        local: {
+          get: async () => ({
+            clearsight_appcheck_debug_token: '550e8400-e29b-41d4-a716-446655440000',
+          }),
+        },
+      },
+    };
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes(':exchangeDebugToken')) {
+        callSequence.push('exchangeDebugToken');
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { debug_token?: string };
+        capturedDebugToken = parsed.debug_token ?? '';
+        return new Response(JSON.stringify({ token: 'mock-appcheck-jwt-token', ttl: '3600s' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('generateContent')) {
+        callSequence.push('generateContent');
+        const hdrs = new Headers(init?.headers);
+        capturedGeminiAppCheckHeader = hdrs.get('X-Firebase-AppCheck') ?? '';
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        controls: [
+                          {
+                            controlId: 'c1',
+                            ifChosenConsequence: 'Starts paid plan',
+                            ifSkippedConsequence: 'No charge',
+                            category: 'BUNDLED_CONTRACT_LOCK',
+                            conciseCallout: 'Locks recurring plan',
+                            isRecommendedSafeExit: false,
+                          },
+                        ],
+                        extractedOffer: {
+                          currencySymbol: '$',
+                          advertisedClaimPrice: 0.99,
+                          advertisedWindowLabel: '14-Day Trial',
+                          recurringPrice: 59.99,
+                          billingPeriod: 'month',
+                          precheckedAddonPrice: 0,
+                          seats: 1,
+                        },
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+
+    const dataUrl = `data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`;
+    const extMod = (await import(dataUrl)) as {
+      extHybridClient: {
+        runEdgeUiShield: (cluster: unknown, mode: string) => Promise<unknown>;
+      };
+    };
+
+    await extMod.extHybridClient.runEdgeUiShield(
+      {
+        containerHeading: 'Start 14-Day Trial',
+        hasOfferSignals: true,
+        controls: [
+          {
+            controlId: 'c1',
+            role: 'button',
+            visibleText: 'Start Trial for $0.99',
+            areaPx: 8000,
+            areaRatioVsLargest: 1,
+            wcagContrastMin: 7.2,
+            effectiveOpacity: 1,
+            visuallySuppressed: false,
+            defaultChecked: false,
+          },
+        ],
+        extractedOffer: {
+          currency: 'USD',
+          currencySymbol: '$',
+          introPrice: 0.99,
+          trialDuration: 14,
+          windowUnit: 'days',
+          recurringPrice: 59.99,
+          billingPeriod: 'month',
+          precheckedAddonPrice: 0,
+          seats: 1,
+        },
+        inlineTermsText: '',
+        discoveredTermsUrl: null,
+      },
+      'prefer_on_device',
+    );
+
+    assert.equal(capturedDebugToken, '550e8400-e29b-41d4-a716-446655440000');
+    assert.equal(callSequence[0], 'exchangeDebugToken');
+    assert.ok(callSequence.includes('generateContent'));
+    assert.equal(capturedGeminiAppCheckHeader, 'mock-appcheck-jwt-token');
+  } finally {
+    for (const t of activeTimers) clearTimeout(t);
+    globalThis.setTimeout = prevSetTimeout;
+    (globalThis as Record<string, unknown>).chrome = prevChrome;
+    globalThis.fetch = prevFetch;
+  }
+});

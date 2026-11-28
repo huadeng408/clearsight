@@ -101,21 +101,35 @@ const SidePanelBootstrap: React.FC = () => {
       let nextActuary: CloudContractActuaryReport | null = null;
       if (modeToUse === 'prefer_on_device' && scanResp.cluster.hasOfferSignals) {
         let termsPlain = scanResp.cluster.inlineTermsText ?? '';
-        if (!termsPlain && scanResp.cluster.discoveredTermsUrl && chromeApi.runtime?.sendMessage) {
+        const discoveredUrl = scanResp.cluster.discoveredTermsUrl;
+        const isPdfHref = Boolean(discoveredUrl && /\.pdf(?:$|[?#])/i.test(discoveredUrl));
+        // Never allow raw .pdf URLs to be forwarded to cloud urlContext un-airlocked
+        let externalUrlForCloud = isPdfHref ? null : discoveredUrl;
+        let blockedByAirlock = false;
+
+        if (!termsPlain && discoveredUrl && chromeApi.runtime?.sendMessage) {
           const fetched = await chromeApi.runtime.sendMessage<TermsFetchResponse>({
             type: 'CLEARSIGHT_FETCH_TERMS_URL',
-            url: scanResp.cluster.discoveredTermsUrl,
+            url: discoveredUrl,
           });
-          if (fetched?.ok) {
+          if (fetched?.blockedByAirlock || (isPdfHref && !fetched?.ok)) {
+            blockedByAirlock = true;
+            externalUrlForCloud = null;
+          } else if (fetched?.ok) {
             termsPlain = fetched.plainText;
+            if (fetched.isPdf) {
+              externalUrlForCloud = null;
+            }
+          } else {
+            externalUrlForCloud = null;
           }
         }
-        if (termsPlain || scanResp.cluster.discoveredTermsUrl) {
+        if (!blockedByAirlock && (termsPlain || externalUrlForCloud)) {
           try {
             const candidate = await extHybridClient.runCloudContractActuary({
               offer: scanResp.cluster.extractedOffer,
               rawTermsText: termsPlain,
-              externalTermsUrl: scanResp.cluster.discoveredTermsUrl,
+              externalTermsUrl: externalUrlForCloud,
               unassumedOffer: scanResp.cluster.extractedOffer.recurringPrice <= 0,
             });
             nextActuary = candidate.noContractFound ? null : candidate;
