@@ -16,9 +16,6 @@ export class ActuaryVerificationError extends Error {
   }
 }
 
-/**
- * Deterministic key-sorted JSON serialization for collision-free composite hashing.
- */
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);
@@ -38,9 +35,6 @@ export function canonicalJson(value: unknown): string {
   );
 }
 
-/**
- * Computes lowercase hex SHA-256 using standard WebCrypto (`crypto.subtle`).
- */
 export async function sha256Hex(input: string): Promise<string> {
   const bytes = new TextEncoder().encode(input);
   const digest = await crypto.subtle.digest('SHA-256', bytes);
@@ -52,19 +46,18 @@ export async function sha256Hex(input: string): Promise<string> {
 /**
  * Computes composite Firestore cache key:
  * K = SHA256( SHA256(NFKC(ToS)) + ":" + canonicalJson(OfferPricingContext) )
- * Prevents a $9.99 1-seat cache entry from colliding with an $89 5-seat enterprise plan!
  */
 export async function computeCompositeActuaryKey(
-  termsTextOrUrl: string,
+  termsTextOrHashBasis: string,
   offer: OfferPricingContext,
 ): Promise<string> {
-  const normalizedTerms = termsTextOrUrl.normalize('NFKC').replace(/\s+/g, ' ').trim();
+  const normalizedTerms = termsTextOrHashBasis.normalize('NFKC').replace(/\s+/g, ' ').trim();
   const termsHash = await sha256Hex(normalizedTerms);
   return sha256Hex(`${termsHash}:${canonicalJson(offer)}`);
 }
 
 /**
- * Builds the Cloud Gemini + Python `codeExecution` actuary prompt.
+ * Builds the Cloud Gemini + Python `codeExecution` actuary prompt evaluating L(d) over d in 0..365.
  */
 export function buildCloudActuaryPrompt(
   offer: OfferPricingContext,
@@ -72,17 +65,19 @@ export function buildCloudActuaryPrompt(
   externalTermsUrl?: string | null,
 ): string {
   const offerJson = canonicalJson(offer);
-  const urlLine = externalTermsUrl ? `\nPublic Terms URL to inspect if text is abbreviated: ${externalTermsUrl}\n` : '';
+  const urlLine = externalTermsUrl
+    ? `\nPublic Terms URL to inspect with urlContext: ${externalTermsUrl}\n`
+    : '';
   return [
     'You are ClearSight Cloud Contract Actuary.',
-    'Given the zero-PII OfferPricingContext and Public Subscription/Cancellation Terms below, write and execute ONE concise Python script using `decimal.Decimal` (NEVER approximate mental math).',
+    'Given the zero-PII OfferPricingContext and Public Subscription/Cancellation Terms, write and execute ONE concise Python script using `decimal.Decimal` (NEVER mental math).',
     'In Python:',
-    '1. Extract the exact cancellation notice cutoff window (e.g., 10-day prior written notice before a 14-day trial ends -> safeCutoffDay = 4, ambushDay = 5; or 24-hour refund cutoff -> safeCutoffDay = 1, ambushDay = 2).',
-    '2. Multiply recurring base price by `seats` (or minimum seats required by the terms if higher).',
-    '3. Compute exact non-refundable total out-of-pocket owed if cancelling on `ambushDay` (`ambushLiabilityAmount` = introPrice + first recurring installment + precheckedAddonPrice + any early-termination clawback percentage of remaining contract installments).',
-    '4. For `postWindowSteps` at months [2, 6, 12], compute monotonically non-decreasing total out-of-pocket if cancelling at month m (cumulative paid through month m + early-termination fee on remaining 12-m months) up to `annualMaxExposure`.',
+    '1. Evaluate total non-refundable out-of-pocket liability `L(d)` for `d` in `range(0, 366)` if written cancellation is sent on day `d` (or hour `d` if `windowUnit == "hours"`).',
+    '2. Respect prior-notice cutoffs (e.g., 10-day prior notice on a 14-day trial means `L(d) == introPrice` for `d <= 4` and jumps at `d = 5`), seat minimums (`max(offer.seats, min_contract_seats)`), prechecked add-on fees, and early-termination percentages on remaining contract months.',
+    '3. Compute `safeCutoffDay = max(d for d in range(0, 366) if L(d) <= introPrice)`, `ambushDay = safeCutoffDay + 1`, `ambushLiabilityAmount = float(L(ambushDay))`, `annualMaxExposure = float(max(L(d) for d in range(0, 366)))`, and `jumpRatio = float(L(ambushDay) / max(Decimal("0.01"), Decimal(str(introPrice))))`.',
+    '4. Sample `postWindowSteps` at months `[2, 6, 12]` (`d = 60, 180, 365`) ensuring non-decreasing monotonic liability.',
     '5. Print `"CLEARSIGHT_ACTUARY_JSON:" + json.dumps(payload)` on a single line with exact keys:',
-    '   safeCutoffDay (int), ambushDay (int), ambushLiabilityAmount (float), jumpRatio (float), annualMaxExposure (float), postWindowSteps ([{"month":int,"totalLiability":float}]), lockTriggerRuleTag (str <=18 chars), clauseRefTag (str <=18 chars), smokingGunQuote (str <=26 words).',
+    '   safeCutoffDay (int), ambushDay (int), ambushLiabilityAmount (float), jumpRatio (float), annualMaxExposure (float), postWindowSteps ([{"month":int,"totalLiability":float}]), lockTriggerRuleTag (str <=18 chars), clauseRefTag (str <=18 chars), smokingGunQuote (str <=24 words).',
     urlLine,
     `OfferPricingContext:\n${offerJson}`,
     '',
@@ -103,10 +98,16 @@ export interface RawCandidatePart {
   };
 }
 
+function requireFiniteNonNegative(val: unknown, fieldName: string): number {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) {
+    throw new ActuaryVerificationError(`Invalid non-finite numeric output for ${fieldName}.`);
+  }
+  return num;
+}
+
 /**
- * Reverse-scans `candidates[0].content.parts` to enforce 100% genuine Python sandbox execution:
- * - Rejects responses lacking `executableCode` or `OUTCOME_OK` (prevents LLM mental-math hallucination);
- * - Extracts the LAST successful `CLEARSIGHT_ACTUARY_JSON:` line (handles self-repair retries cleanly).
+ * Reverse-scans `candidates[0].content.parts` to enforce 100% genuine Python sandbox execution.
  */
 export function parseVerifiedActuaryResponse(params: {
   parts: RawCandidatePart[];
@@ -129,9 +130,15 @@ export function parseVerifiedActuaryResponse(params: {
     if ((outcome === 'OUTCOME_OK' || outcome === 'OK') && outText.includes('CLEARSIGHT_ACTUARY_JSON:')) {
       const afterMarker = outText.split('CLEARSIGHT_ACTUARY_JSON:').pop()?.trim() ?? '';
       const firstLine = afterMarker.split(/\r?\n/)[0]?.trim() ?? '';
-      matchedOutputJson = JSON.parse(firstLine) as Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(firstLine);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          matchedOutputJson = parsed as Record<string, unknown>;
+        }
+      } catch {
+        throw new ActuaryVerificationError('Malformed JSON emitted after CLEARSIGHT_ACTUARY_JSON marker.');
+      }
 
-      // Find the immediately preceding executableCode block
       for (let j = i - 1; j >= 0; j--) {
         if (parts[j]?.executableCode?.code) {
           matchedPythonCode = String(parts[j].executableCode!.code).trim();
@@ -149,23 +156,34 @@ export function parseVerifiedActuaryResponse(params: {
   }
 
   const sym = offer.currencySymbol || '$';
-  const safeCutoffDay = Math.max(0, Math.round(Number(matchedOutputJson.safeCutoffDay ?? 0)));
-  const ambushDay = Math.max(safeCutoffDay + 1, Math.round(Number(matchedOutputJson.ambushDay ?? safeCutoffDay + 1)));
-  const ambushLiabilityAmount = Number(Number(matchedOutputJson.ambushLiabilityAmount ?? 0).toFixed(2));
+  const safeCutoffDay = Math.round(requireFiniteNonNegative(matchedOutputJson.safeCutoffDay ?? 0, 'safeCutoffDay'));
+  const ambushDay = Math.max(
+    safeCutoffDay + 1,
+    Math.round(requireFiniteNonNegative(matchedOutputJson.ambushDay ?? safeCutoffDay + 1, 'ambushDay')),
+  );
+  const ambushLiabilityAmount = Number(
+    requireFiniteNonNegative(matchedOutputJson.ambushLiabilityAmount, 'ambushLiabilityAmount').toFixed(2),
+  );
   const annualMaxExposure = Math.max(
     ambushLiabilityAmount,
-    Number(Number(matchedOutputJson.annualMaxExposure ?? ambushLiabilityAmount).toFixed(2)),
+    Number(
+      requireFiniteNonNegative(
+        matchedOutputJson.annualMaxExposure ?? ambushLiabilityAmount,
+        'annualMaxExposure',
+      ).toFixed(2),
+    ),
   );
 
   const rawSteps = Array.isArray(matchedOutputJson.postWindowSteps)
-    ? (matchedOutputJson.postWindowSteps as Array<Record<string, unknown>>)
+    ? matchedOutputJson.postWindowSteps
     : [];
 
-  // Enforce monotonic staircase non-decreasing invariant
   let runningFloor = ambushLiabilityAmount;
-  const postWindowSteps: PostWindowStep[] = rawSteps.slice(0, 6).map((st, idx) => {
-    const m = Math.max(1, Math.round(Number(st.month ?? (idx + 1) * 3)));
-    const val = Math.max(runningFloor, Number(Number(st.totalLiability ?? runningFloor).toFixed(2)));
+  const postWindowSteps: PostWindowStep[] = rawSteps.slice(0, 6).map((item: unknown, idx: number) => {
+    const st = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+    const m = Math.max(1, Math.round(requireFiniteNonNegative(st.month ?? (idx + 1) * 3, 'step.month')));
+    const rawVal = requireFiniteNonNegative(st.totalLiability ?? runningFloor, 'step.totalLiability');
+    const val = Math.max(runningFloor, Number(rawVal.toFixed(2)));
     runningFloor = val;
     return { month: m, totalLiability: Math.min(annualMaxExposure, val) };
   });
@@ -173,30 +191,32 @@ export function parseVerifiedActuaryResponse(params: {
   if (postWindowSteps.length === 0) {
     postWindowSteps.push(
       { month: 2, totalLiability: ambushLiabilityAmount },
-      { month: 6, totalLiability: Number(((ambushLiabilityAmount + annualMaxExposure) / 2).toFixed(2)) },
+      {
+        month: 6,
+        totalLiability: Number(((ambushLiabilityAmount + annualMaxExposure) / 2).toFixed(2)),
+      },
       { month: 12, totalLiability: annualMaxExposure },
     );
   }
 
-  const denom = Math.max(0.01, offer.introPrice > 0 ? offer.introPrice : 1);
-  const jumpRatio =
-    offer.introPrice > 0
-      ? Number((ambushLiabilityAmount / denom).toFixed(0))
-      : Number(ambushLiabilityAmount.toFixed(0));
+  // Exact SPEC-CLEARSIGHT-V2 §2.3 JumpRatio formula: L(d_ambush) / max(0.01, introPrice)
+  const denom = Math.max(0.01, offer.introPrice);
+  const jumpRatio = Math.round(ambushLiabilityAmount / denom);
 
   const isHours = offer.windowUnit === 'hours';
+  const duration = Math.max(1, offer.trialDuration || 14);
   const advertisedPriceLabel =
     offer.introPrice <= 0 ? `${sym}0 Fee` : `${sym}${offer.introPrice.toFixed(2)}`;
   const advertisedPromiseSub = isHours
-    ? `First ${offer.trialDays}h refund window`
-    : `“${offer.trialDays}-Day Trial” promise`;
-  const safeCutoffLabel = isHours ? `${offer.trialDays}h Cutoff` : `Day ${safeCutoffDay} Cutoff`;
+    ? `First ${duration}h refund window`
+    : `“${duration}-Day Trial” promise`;
+  const safeCutoffLabel = isHours ? `${duration}h Cutoff` : `Day ${safeCutoffDay} Cutoff`;
   const windowBannerLabel = isHours
-    ? `Advertised ${offer.trialDays}-Hour Free Cancel Window`
-    : `Advertised “${offer.trialDays}-Day Trial” Window (Days 0–${offer.trialDays})`;
+    ? `Advertised ${duration}-Hour Free Cancel Window`
+    : `Advertised “${duration}-Day Trial” Window (Days 0–${duration})`;
 
   const ambushSummarySub = isHours
-    ? `Non-refundable cliff after ${offer.trialDays}h`
+    ? `Non-refundable cliff after ${duration}h`
     : offer.introPrice > 0
       ? `Locked on Day ${ambushDay} (${jumpRatio}× jump)`
       : `Locked on Day ${ambushDay}`;
@@ -204,6 +224,7 @@ export function parseVerifiedActuaryResponse(params: {
   return {
     cacheKey,
     currencySymbol: sym,
+    windowUnit: offer.windowUnit,
     advertisedPriceLabel,
     advertisedPromiseSub,
     lockTriggerRuleTag: String(matchedOutputJson.lockTriggerRuleTag || 'Notice Lock').slice(0, 22),
@@ -213,7 +234,7 @@ export function parseVerifiedActuaryResponse(params: {
     jumpRatio,
     safeCutoffDay,
     safeCutoffLabel,
-    windowEndDay: offer.trialDays,
+    windowEndDay: duration,
     windowBannerLabel,
     annualMaxExposure,
     postWindowSteps,

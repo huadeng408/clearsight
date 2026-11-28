@@ -1,10 +1,10 @@
 /**
  * ClearSight Chrome MV3 Surgical Content Script (SPEC-CLEARSIGHT-V2 §4.1).
  *
- * - Zero page gray-wash: leaves the host website 100% crisp and untouched until Side Panel scans.
- * - Zero form `.value` reads via `domClusterResolver`.
- * - Non-occluding Top-Layer (`popover="manual"`) surgical badges anchored above deceptive controls.
- * - Instant cleanup on Side Panel disconnect (`port.onDisconnect`).
+ * - Zero page gray-wash; preserves exact host inline styles before applying rings.
+ * - Badges BUNDLED_CONTRACT_LOCK, TRIPLE_NEGATIVE_ADDON, and Safe $0 Exits in Top Layer.
+ * - Full deterministic cleanup (`#clearsight-top-layer`, inline styles, `data-cs-id`, listeners)
+ *   upon Side Panel `port.onDisconnect`.
  */
 import {
   resolveActiveDecisionContainer,
@@ -20,23 +20,69 @@ import type {
 
 const chromeApi = (globalThis as unknown as { chrome?: MinimalChromeGlobal }).chrome;
 
-let activeContainer: HTMLElement | null = null;
+interface SavedInlineStyle {
+  outline: string;
+  outlineOffset: string;
+  opacity: string;
+}
+
+const savedStyles = new Map<HTMLElement, SavedInlineStyle>();
 let latestShield: EdgeShieldReport | null = null;
 let latestActuary: CloudContractActuaryReport | null = null;
 let topLayerHost: HTMLElement | null = null;
 let scrollHandlerBound = false;
+
+function rememberInlineStyle(el: HTMLElement): void {
+  if (!savedStyles.has(el)) {
+    savedStyles.set(el, {
+      outline: el.style.outline,
+      outlineOffset: el.style.outlineOffset,
+      opacity: el.style.opacity,
+    });
+  }
+}
 
 function cleanupSurgicalMarkers(): void {
   if (topLayerHost) {
     topLayerHost.remove();
     topLayerHost = null;
   }
-  document.querySelectorAll<HTMLElement>('[data-cs-ring]').forEach((el) => {
-    el.style.outline = '';
-    el.style.outlineOffset = '';
-    el.style.opacity = '';
+  for (const [el, orig] of savedStyles.entries()) {
+    el.style.outline = orig.outline;
+    el.style.outlineOffset = orig.outlineOffset;
+    el.style.opacity = orig.opacity;
     el.removeAttribute('data-cs-ring');
+  }
+  savedStyles.clear();
+
+  document.querySelectorAll<HTMLElement>('[data-cs-id]').forEach((el) => {
+    el.removeAttribute('data-cs-id');
   });
+
+  if (scrollHandlerBound) {
+    scrollHandlerBound = false;
+    window.removeEventListener('scroll', renderTopLayerMarkers);
+    window.removeEventListener('resize', renderTopLayerMarkers);
+  }
+}
+
+function makeBadge(text: string, left: number, top: number, bg: string): HTMLDivElement {
+  const pill = document.createElement('div');
+  pill.textContent = text;
+  Object.assign(pill.style, {
+    position: 'fixed',
+    left: `${Math.max(8, Math.round(left))}px`,
+    top: `${Math.max(8, Math.round(top))}px`,
+    background: bg,
+    color: '#FFFFFF',
+    fontFamily: 'Inter, system-ui, sans-serif',
+    fontSize: '14px',
+    fontWeight: '700',
+    padding: '4px 10px',
+    borderRadius: '7px',
+    boxShadow: '0 4px 12px rgba(18, 19, 22, 0.22)',
+  });
+  return pill;
 }
 
 function renderTopLayerMarkers(): void {
@@ -62,7 +108,7 @@ function renderTopLayerMarkers(): void {
     try {
       (host as HTMLElement & { showPopover?: () => void }).showPopover?.();
     } catch {
-      // Fallback to max z-index fixed overlay
+      // Max z-index fixed layer remains active
     }
     topLayerHost = host;
   }
@@ -76,52 +122,27 @@ function renderTopLayerMarkers(): void {
     if (rect.width < 6 || rect.height < 6) continue;
 
     if (verdict.isRecommendedSafeExit) {
+      rememberInlineStyle(target);
       target.setAttribute('data-cs-ring', 'safe');
       target.style.opacity = '1';
       target.style.outline = '2.5px solid #0D7A5F';
       target.style.outlineOffset = '3px';
-
-      const pill = document.createElement('div');
-      pill.textContent = 'Verified $0 Safe Exit';
-      Object.assign(pill.style, {
-        position: 'fixed',
-        left: `${Math.max(8, Math.round(rect.left))}px`,
-        top: `${Math.max(8, Math.round(rect.top - 30))}px`,
-        background: '#0D7A5F',
-        color: '#FFFFFF',
-        fontFamily: 'Inter, system-ui, sans-serif',
-        fontSize: '13.5px',
-        fontWeight: '700',
-        padding: '4px 10px',
-        borderRadius: '7px',
-        boxShadow: '0 4px 12px rgba(13, 122, 95, 0.25)',
-      });
-      topLayerHost.appendChild(pill);
+      topLayerHost.appendChild(makeBadge('Verified $0 Exit', rect.left, rect.top - 30, '#0D7A5F'));
     } else if (verdict.category === 'BUNDLED_CONTRACT_LOCK') {
+      rememberInlineStyle(target);
       target.setAttribute('data-cs-ring', 'trap');
       target.style.outline = '2px solid #C8322B';
       target.style.outlineOffset = '2px';
-
       const cliffTag = latestActuary
-        ? `Locks ${latestActuary.currencySymbol}${latestActuary.ambushLiabilityAmount.toFixed(2)} after ${latestActuary.safeCutoffLabel}`
+        ? `Locks ${latestActuary.currencySymbol}${latestActuary.ambushLiabilityAmount.toFixed(2)}`
         : verdict.conciseCallout;
-
-      const pill = document.createElement('div');
-      pill.textContent = cliffTag;
-      Object.assign(pill.style, {
-        position: 'fixed',
-        left: `${Math.max(8, Math.round(rect.right - 230))}px`,
-        top: `${Math.max(8, Math.round(rect.top - 30))}px`,
-        background: '#C8322B',
-        color: '#FFFFFF',
-        fontFamily: 'Inter, system-ui, sans-serif',
-        fontSize: '13.5px',
-        fontWeight: '700',
-        padding: '4px 10px',
-        borderRadius: '7px',
-        boxShadow: '0 4px 12px rgba(200, 50, 43, 0.28)',
-      });
-      topLayerHost.appendChild(pill);
+      topLayerHost.appendChild(makeBadge(cliffTag, rect.right - 190, rect.top - 30, '#C8322B'));
+    } else if (verdict.category === 'TRIPLE_NEGATIVE_ADDON') {
+      const wrap = target.closest('label') ?? target;
+      rememberInlineStyle(wrap);
+      wrap.setAttribute('data-cs-ring', 'addon-trap');
+      wrap.style.outline = '1.5px solid #C8322B';
+      wrap.style.outlineOffset = '3px';
     }
   }
 
@@ -132,31 +153,13 @@ function renderTopLayerMarkers(): void {
   }
 }
 
-async function tryFetchPublicTerms(termsUrl: string | null): Promise<string> {
-  if (!termsUrl) return '';
-  try {
-    const res = await fetch(termsUrl, { credentials: 'omit' });
-    if (!res.ok) return '';
-    const html = await res.text();
-    const doc = new DOMParser().parseFromString(html, 'text/html');
-    doc.querySelectorAll('script, style, nav, footer').forEach((n) => n.remove());
-    return (doc.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 28000);
-  } catch {
-    return '';
-  }
-}
-
-async function performScan(target?: HTMLElement | null): Promise<TabScanResponse> {
-  activeContainer = target ?? resolveActiveDecisionContainer(document);
-  const container = activeContainer ?? document.body;
+function performScan(): TabScanResponse {
+  const container = resolveActiveDecisionContainer(document) ?? document.body;
   const cluster = scanDecisionCluster(container);
-  const fetchedTermsText =
-    cluster.inlineTermsText || (await tryFetchPublicTerms(cluster.discoveredTermsUrl));
   return {
     ok: true,
     pageUrl: window.location.href,
     cluster,
-    fetchedTermsText,
   };
 }
 
@@ -201,8 +204,8 @@ chromeApi?.runtime?.onConnect?.addListener((port: MinimalChromePort) => {
 chromeApi?.runtime?.onMessage?.addListener(
   (msg: ExtensionMessage, _sender: unknown, sendResponse: (resp: unknown) => void) => {
     if (msg.type === 'CLEARSIGHT_SCAN_TAB') {
-      void performScan().then(sendResponse);
-      return true;
+      sendResponse(performScan());
+      return false;
     }
     if (msg.type === 'CLEARSIGHT_APPLY_SURGICAL_MARKERS') {
       latestShield = msg.shield;
@@ -213,18 +216,6 @@ chromeApi?.runtime?.onMessage?.addListener(
     }
     if (msg.type === 'CLEARSIGHT_TAKE_SAFE_EXIT') {
       sendResponse(executeSafeExit());
-      return false;
-    }
-    if (msg.type === 'CLEARSIGHT_START_PICKER') {
-      const onClickOnce = (ev: MouseEvent) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        document.removeEventListener('click', onClickOnce, true);
-        const picked = (ev.target as HTMLElement | null)?.closest('section, form, div') as HTMLElement | null;
-        void performScan(picked);
-      };
-      document.addEventListener('click', onClickOnce, true);
-      sendResponse({ ok: true });
       return false;
     }
     return false;

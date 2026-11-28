@@ -11,12 +11,12 @@ const BASE_OFFER: OfferPricingContext = {
   currency: 'USD',
   currencySymbol: '$',
   introPrice: 0.99,
-  trialDays: 14,
+  trialDuration: 14,
+  windowUnit: 'days',
   recurringPrice: 59.99,
   billingPeriod: 'month',
   precheckedAddonPrice: 14.99,
   seats: 1,
-  windowUnit: 'days',
 };
 
 test('Seam S4.1: Composite cache key isolates 1-seat personal offer from 5-seat enterprise offer on identical ToS', async () => {
@@ -30,7 +30,7 @@ test('Seam S4.1: Composite cache key isolates 1-seat personal offer from 5-seat 
   assert.equal(k1, k1Repeat);
 });
 
-test('Seam S4.2: Rejects LLM mental-math JSON when executableCode / OUTCOME_OK is absent', () => {
+test('Seam S4.2: Rejects LLM mental-math JSON when executableCode / OUTCOME_OK is absent or malformed', () => {
   assert.throws(
     () =>
       parseVerifiedActuaryResponse({
@@ -38,6 +38,22 @@ test('Seam S4.2: Rejects LLM mental-math JSON when executableCode / OUTCOME_OK i
           {
             text: 'CLEARSIGHT_ACTUARY_JSON:{"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":405.92}',
           },
+        ],
+        cacheKey: 'a'.repeat(64),
+        offer: BASE_OFFER,
+        latencyMs: 900,
+        modelUsed: 'gemini-3.5-flash-lite',
+        inferenceSource: 'in_cloud',
+      }),
+    ActuaryVerificationError,
+  );
+
+  assert.throws(
+    () =>
+      parseVerifiedActuaryResponse({
+        parts: [
+          { executableCode: { code: 'print(1)' } },
+          { codeExecutionResult: { outcome: 'OUTCOME_OK', output: 'CLEARSIGHT_ACTUARY_JSON:{broken' } },
         ],
         cacheKey: 'a'.repeat(64),
         offer: BASE_OFFER,
@@ -82,4 +98,25 @@ test('Seam S4.3: Reverse-scans multi-attempt codeExecution parts and extracts th
   assert.ok(report.executedPythonScript.includes('Decimal'));
   assert.ok(report.postWindowSteps[0].totalLiability <= report.postWindowSteps[1].totalLiability);
   assert.ok(report.postWindowSteps[1].totalLiability <= report.postWindowSteps[2].totalLiability);
+});
+
+test('Seam S4.4: Uses max(0.01, introPrice) denominator on $0 free-trial offers per SPEC §2.3', () => {
+  const report = parseVerifiedActuaryResponse({
+    parts: [
+      { executableCode: { code: 'from decimal import Decimal' } },
+      {
+        codeExecutionResult: {
+          outcome: 'OUTCOME_OK',
+          output:
+            'CLEARSIGHT_ACTUARY_JSON:{"safeCutoffDay":7,"ambushDay":8,"ambushLiabilityAmount":1083.00,"annualMaxExposure":1083.00,"postWindowSteps":[],"lockTriggerRuleTag":"§3.1 Lock","clauseRefTag":"§3.1","smokingGunQuote":"3 seats billed upfront."}\n',
+        },
+      },
+    ],
+    cacheKey: 'c'.repeat(64),
+    offer: { ...BASE_OFFER, introPrice: 0 },
+    latencyMs: 3200,
+    modelUsed: 'gemini-3.5-flash-lite',
+    inferenceSource: 'in_cloud',
+  });
+  assert.equal(report.jumpRatio, 108300);
 });

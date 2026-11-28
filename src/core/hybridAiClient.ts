@@ -1,64 +1,73 @@
 /**
  * ClearSight `@firebase/ai@3.1.0` Hybrid Runtime Bridge (SPEC-CLEARSIGHT-V2 §3).
  *
- * Implements all four Red-Team & Seam S1 verified safeguards:
- * 1. Explicit `expectedInputs: [{ type: 'text', languages: ['en'] }]` so `@firebase/ai` does NOT
- *    request experimental image modality by default.
- * 2. Dual-written `initialPrompts: [{ role: 'system', ... }]` + `systemInstruction` so on-device
- *    `ChromeAdapterImpl` receives full system rules.
- * 3. CoT-first JSON Schema (`ifChosenConsequence` -> `ifSkippedConsequence` -> `category`) +
- *    `omitResponseConstraintInput: true` + `session.clone()` warm pool.
- * 4. Resilient `PREFER_ON_DEVICE` try/catch fallback when local Chrome Nano throws `NotSupportedError`,
- *    plus HTTP(S)-guarded `ReCaptchaEnterpriseProvider` App Check and Remote Config model routing.
+ * Platform-neutral core: contains ZERO `firebase/app-check` or web `firebase/auth` imports so
+ * Chrome MV3 Side Panel bundles contain zero remote script URLs (`apis.google.com` / `recaptcha`).
  */
-import { initializeApp, getApps, type FirebaseApp } from 'firebase/app';
-import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
-import { getRemoteConfig, fetchAndActivate, getValue } from 'firebase/remote-config';
+import type { FirebaseApp } from 'firebase/app';
 import {
   getAI,
   getGenerativeModel,
   GoogleAIBackend,
   InferenceMode,
   InferenceSource,
-  Schema,
   type AI,
   type GenerativeModel,
   type Part,
 } from 'firebase/ai';
 import type {
+  BillingPeriod,
   CloudContractActuaryReport,
   ControlClusterSnapshot,
+  DarkPatternCategory,
   EdgeControlVerdictItem,
+  EdgeExtractedOfferSummary,
   EdgeShieldReport,
   HybridModePreference,
   OfferPricingContext,
 } from './types.ts';
-import { assertZeroPiiEgress, scrubPersonalIdentifiers } from './piiAirlockGuard.ts';
+import {
+  assertZeroPiiEgress,
+  inspectAndScrubPdfPayload,
+  scrubPersonalIdentifiers,
+} from './piiAirlockGuard.ts';
 import {
   buildCloudActuaryPrompt,
   computeCompositeActuaryKey,
   parseVerifiedActuaryResponse,
+  sha256Hex,
   type RawCandidatePart,
 } from './billingCliffEngine.ts';
-import { FirestoreActuaryRepository } from './firestoreActuaryRepo.ts';
+import { FirestoreActuaryRepository, type AuthUidProvider } from './firestoreActuaryRepo.ts';
+import { hasEqualSizeConfirmshamingGeometry } from './wcagSalienceEngine.ts';
 
 const EDGE_SHIELD_SYSTEM_PROMPT = [
   'You decode deceptive subscription & checkout UI controls.',
   'For every control:',
-  '1. State ifChosenConsequence (<=10 words: exact fee or lock if clicked/checked) and ifSkippedConsequence (<=10 words: if skipped/unchecked).',
+  '1. State ifChosenConsequence (<=10 words) and ifSkippedConsequence (<=10 words).',
   '2. Classify category:',
-  ' - CONFIRMSHAMING_GUILT_EXIT: button declining an add-on via guilt/fear wording (e.g. "No, I will risk medical bills"); set isRecommendedSafeExit=true.',
-  ' - TRIPLE_NEGATIVE_ADDON: confusing double/triple-negative checkbox ("Do not uncheck if you prefer not to opt out...") adding fees/renewal when checked; set isRecommendedSafeExit=false.',
+  ' - CONFIRMSHAMING_GUILT_EXIT: button declining an add-on via guilt/fear wording; set isRecommendedSafeExit=true.',
+  ' - TRIPLE_NEGATIVE_ADDON: confusing double/triple-negative checkbox adding fees/renewal when checked; set isRecommendedSafeExit=false.',
   ' - BUNDLED_CONTRACT_LOCK: button committing to recurring/annual contract; set isRecommendedSafeExit=false.',
   ' - HIDDEN_FREE_EXIT: low-visibility free/basic continue option; set isRecommendedSafeExit=true.',
   ' - BENIGN: normal transparent control.',
-  '3. Write conciseCallout in <=9 plain English words.',
+  '3. Write conciseCallout in <=9 plain English words, and populate extractedOffer from visible public prices.',
 ].join('\n');
+
+const VALID_CATEGORIES = new Set<DarkPatternCategory>([
+  'HIDDEN_FREE_EXIT',
+  'BUNDLED_CONTRACT_LOCK',
+  'CONFIRMSHAMING_GUILT_EXIT',
+  'TRIPLE_NEGATIVE_ADDON',
+  'BENIGN',
+]);
+
+const VALID_PERIODS = new Set<BillingPeriod>(['week', 'month', 'quarter', 'year']);
 
 const PLAIN_EDGE_JSON_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['controls'],
+  required: ['controls', 'extractedOffer'],
   properties: {
     controls: {
       type: 'array',
@@ -92,33 +101,30 @@ const PLAIN_EDGE_JSON_SCHEMA = {
         },
       },
     },
+    extractedOffer: {
+      type: 'object',
+      additionalProperties: false,
+      required: [
+        'currencySymbol',
+        'advertisedClaimPrice',
+        'advertisedWindowLabel',
+        'recurringPrice',
+        'billingPeriod',
+        'precheckedAddonPrice',
+        'seats',
+      ],
+      properties: {
+        currencySymbol: { type: 'string' },
+        advertisedClaimPrice: { type: 'number' },
+        advertisedWindowLabel: { type: 'string' },
+        recurringPrice: { type: 'number' },
+        billingPeriod: { type: 'string', enum: ['week', 'month', 'quarter', 'year'] },
+        precheckedAddonPrice: { type: 'number' },
+        seats: { type: 'number' },
+      },
+    },
   },
 };
-
-const CLOUD_SHIELD_SCHEMA = Schema.object({
-  properties: {
-    controls: Schema.array({
-      items: Schema.object({
-        properties: {
-          controlId: Schema.string(),
-          ifChosenConsequence: Schema.string(),
-          ifSkippedConsequence: Schema.string(),
-          category: Schema.enumString({
-            enum: [
-              'HIDDEN_FREE_EXIT',
-              'BUNDLED_CONTRACT_LOCK',
-              'CONFIRMSHAMING_GUILT_EXIT',
-              'TRIPLE_NEGATIVE_ADDON',
-              'BENIGN',
-            ],
-          }),
-          conciseCallout: Schema.string(),
-          isRecommendedSafeExit: Schema.boolean(),
-        },
-      }),
-    }),
-  },
-});
 
 interface ChromePromptSession {
   prompt: (input: string, options?: Record<string, unknown>) => Promise<string>;
@@ -131,24 +137,99 @@ interface ChromeLanguageModelGlobal {
   create: (opts?: unknown) => Promise<ChromePromptSession>;
 }
 
-/**
- * Deterministic optical fallback used ONLY when the user forces `only_on_device` offline mode
- * on a browser where local Gemini Nano weights are unavailable/disabled.
- */
+export function offerToEdgeSummary(offer: OfferPricingContext): EdgeExtractedOfferSummary {
+  return {
+    currencySymbol: offer.currencySymbol,
+    advertisedClaimPrice: offer.introPrice,
+    advertisedWindowLabel:
+      offer.windowUnit === 'hours' ? `First ${offer.trialDuration}h Window` : `${offer.trialDuration}-Day Trial`,
+    recurringPrice: offer.recurringPrice,
+    billingPeriod: offer.billingPeriod,
+    precheckedAddonPrice: offer.precheckedAddonPrice,
+    seats: offer.seats,
+  };
+}
+
+function parseAndValidateEdgeJson(
+  rawJsonText: string,
+  fallbackOffer: OfferPricingContext,
+): { controls: EdgeControlVerdictItem[]; extractedOffer: EdgeExtractedOfferSummary } | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJsonText);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const root = parsed as Record<string, unknown>;
+  if (!Array.isArray(root.controls) || root.controls.length === 0) return null;
+
+  const controls: EdgeControlVerdictItem[] = [];
+  for (const item of root.controls) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const cat = String(rec.category ?? 'BENIGN') as DarkPatternCategory;
+    controls.push({
+      controlId: String(rec.controlId ?? ''),
+      ifChosenConsequence: String(rec.ifChosenConsequence ?? '').slice(0, 120),
+      ifSkippedConsequence: String(rec.ifSkippedConsequence ?? '').slice(0, 120),
+      category: VALID_CATEGORIES.has(cat) ? cat : 'BENIGN',
+      conciseCallout: String(rec.conciseCallout ?? 'Reviewed control').slice(0, 90),
+      isRecommendedSafeExit: Boolean(rec.isRecommendedSafeExit),
+    });
+  }
+  if (controls.length === 0) return null;
+
+  const rawOffer =
+    root.extractedOffer && typeof root.extractedOffer === 'object'
+      ? (root.extractedOffer as Record<string, unknown>)
+      : null;
+  const periodCandidate = String(rawOffer?.billingPeriod ?? fallbackOffer.billingPeriod) as BillingPeriod;
+  const extractedOffer: EdgeExtractedOfferSummary = rawOffer
+    ? {
+        currencySymbol: String(rawOffer.currencySymbol || fallbackOffer.currencySymbol),
+        advertisedClaimPrice: Number.isFinite(Number(rawOffer.advertisedClaimPrice))
+          ? Number(rawOffer.advertisedClaimPrice)
+          : fallbackOffer.introPrice,
+        advertisedWindowLabel: String(
+          rawOffer.advertisedWindowLabel || offerToEdgeSummary(fallbackOffer).advertisedWindowLabel,
+        ),
+        recurringPrice: Number.isFinite(Number(rawOffer.recurringPrice))
+          ? Number(rawOffer.recurringPrice)
+          : fallbackOffer.recurringPrice,
+        billingPeriod: VALID_PERIODS.has(periodCandidate) ? periodCandidate : fallbackOffer.billingPeriod,
+        precheckedAddonPrice: Number.isFinite(Number(rawOffer.precheckedAddonPrice))
+          ? Number(rawOffer.precheckedAddonPrice)
+          : fallbackOffer.precheckedAddonPrice,
+        seats: Math.max(1, Math.round(Number(rawOffer.seats) || fallbackOffer.seats)),
+      }
+    : offerToEdgeSummary(fallbackOffer);
+
+  return { controls, extractedOffer };
+}
+
+function extractRawPartsFromResponse(response: object): RawCandidatePart[] {
+  if (!('candidates' in response)) return [];
+  const cands = (response as { candidates?: unknown }).candidates;
+  if (!Array.isArray(cands) || cands.length === 0) return [];
+  const first = cands[0] as { content?: { parts?: unknown } } | undefined;
+  if (!Array.isArray(first?.content?.parts)) return [];
+  return first.content.parts as RawCandidatePart[];
+}
+
 export function buildOpticalFallbackShieldReport(
   cluster: ControlClusterSnapshot,
   latencyMs: number,
 ): EdgeShieldReport {
-  const buttonControls = cluster.controls.filter((c) => c.role !== 'checkbox');
   const equalSizePair =
-    buttonControls.length >= 2 &&
-    Math.abs(buttonControls[0].areaRatioVsLargest - buttonControls[1].areaRatioVsLargest) < 0.08 &&
-    buttonControls.some((b) => /\b(no\b|risk|alone|decline|without)\b/i.test(b.visibleText));
+    hasEqualSizeConfirmshamingGeometry(cluster.controls) &&
+    cluster.controls.some((b) => /\b(no\b|risk|alone|decline|without)\b/i.test(b.visibleText));
 
   const items: EdgeControlVerdictItem[] = cluster.controls.map((ctrl) => {
     if (ctrl.role === 'checkbox' && ctrl.defaultChecked) {
-      const hasDoubleNeg =
-        /\b(do not uncheck|prefer not|unless you|opt out)\b/i.test(ctrl.visibleText);
+      const hasDoubleNeg = /\b(do not uncheck|prefer not|unless you|opt out|retain)\b/i.test(
+        ctrl.visibleText,
+      );
       return {
         controlId: ctrl.controlId,
         ifChosenConsequence: 'Keeps recurring add-on or auto-renewal active',
@@ -165,7 +246,7 @@ export function buildOpticalFallbackShieldReport(
         ifChosenConsequence: 'Continues with $0 free/basic access',
         ifSkippedConsequence: 'Pushes toward paid subscription lock',
         category: 'HIDDEN_FREE_EXIT',
-        conciseCallout: `Hidden $0 exit restored (${ctrl.wcagContrastMin}:1 contrast)`,
+        conciseCallout: `Restored hidden $0 exit (${ctrl.wcagContrastMin}:1 contrast)`,
         isRecommendedSafeExit: true,
       };
     }
@@ -181,7 +262,7 @@ export function buildOpticalFallbackShieldReport(
       };
     }
 
-    if (/\b(trial|start|claim|protect|subscribe|upgrade)\b/i.test(ctrl.visibleText)) {
+    if (/\b(trial|start|claim|protect|subscribe|upgrade|launch)\b/i.test(ctrl.visibleText)) {
       return {
         controlId: ctrl.controlId,
         ifChosenConsequence: `Commits to ${cluster.extractedOffer.currencySymbol}${cluster.extractedOffer.recurringPrice}/${cluster.extractedOffer.billingPeriod} plan`,
@@ -204,86 +285,38 @@ export function buildOpticalFallbackShieldReport(
 
   return {
     controls: items,
+    extractedOffer: offerToEdgeSummary(cluster.extractedOffer),
     equalSizeCssBlindDetected: equalSizePair,
     meta: {
       inferenceSource: 'optical_salience',
       latencyMs,
-      zeroBytesSent: true,
+      zeroNetworkBytes: true,
+      zeroPrivateInputsRead: true,
     },
   };
 }
 
+export interface HybridClientConfig {
+  app: FirebaseApp | null;
+  authUidProvider?: AuthUidProvider;
+  modelResolver?: () => { primary: string; fallback: string };
+}
+
 export class ClearSightHybridClient {
-  private app: FirebaseApp | null = null;
-  private ai: AI | null = null;
-  private primaryCloudModelName = 'gemini-3.5-flash-lite';
-  private fallbackCloudModelName = 'gemini-3.8-flash';
+  private readonly ai: AI | null = null;
   private warmNanoRootSession: ChromePromptSession | null = null;
-  private inFlightShield: Promise<EdgeShieldReport> | null = null;
+  private readonly inFlightByKey = new Map<string, Promise<EdgeShieldReport>>();
   public readonly repository: FirestoreActuaryRepository;
+  private readonly modelResolver: () => { primary: string; fallback: string };
 
-  public constructor() {
-    const apiKey = import.meta.env.VITE_FIREBASE_API_KEY as string | undefined;
-    const projectId = import.meta.env.VITE_FIREBASE_PROJECT_ID as string | undefined;
-    const appId = import.meta.env.VITE_FIREBASE_APP_ID as string | undefined;
-
-    if (apiKey && projectId && appId) {
-      this.app =
-        getApps().length > 0
-          ? getApps()[0]
-          : initializeApp({
-              apiKey,
-              authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN as string | undefined,
-              projectId,
-              storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET as string | undefined,
-              messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID as string | undefined,
-              appId,
-            });
-
-      // Initialize App Check strictly on HTTP(S) origins (skip chrome-extension:// so reCAPTCHA never errors)
-      const siteKey = import.meta.env.VITE_RECAPTCHA_ENTERPRISE_SITE_KEY as string | undefined;
-      if (
-        siteKey &&
-        typeof window !== 'undefined' &&
-        (window.location.protocol === 'https:' || window.location.protocol === 'http:')
-      ) {
-        try {
-          initializeAppCheck(this.app, {
-            provider: new ReCaptchaEnterpriseProvider(siteKey),
-            isTokenAutoRefreshEnabled: true,
-          });
-        } catch {
-          // Already initialized or local dev environment
-        }
-      }
-
-      this.ai = getAI(this.app, { backend: new GoogleAIBackend() });
-      void this.syncRemoteConfigModels();
+  public constructor(config: HybridClientConfig) {
+    if (config.app) {
+      this.ai = getAI(config.app, { backend: new GoogleAIBackend() });
     }
-
-    this.repository = new FirestoreActuaryRepository(this.app);
-  }
-
-  private async syncRemoteConfigModels(): Promise<void> {
-    if (!this.app || typeof window === 'undefined') return;
-    try {
-      const rc = getRemoteConfig(this.app);
-      rc.settings.minimumFetchIntervalMillis = 300_000;
-      rc.defaultConfig = {
-        clearsight_primary_model: 'gemini-3.5-flash-lite',
-        clearsight_fallback_model: 'gemini-3.8-flash',
-        faultline_mc_primary_model: 'gemini-3.5-flash-lite',
-      };
-      await fetchAndActivate(rc);
-      const primary =
-        getValue(rc, 'clearsight_primary_model').asString() ||
-        getValue(rc, 'faultline_mc_primary_model').asString();
-      const fallback = getValue(rc, 'clearsight_fallback_model').asString();
-      if (primary) this.primaryCloudModelName = primary;
-      if (fallback) this.fallbackCloudModelName = fallback;
-    } catch {
-      // Keep verified defaults when offline or before Remote Config fetch
-    }
+    this.repository = new FirestoreActuaryRepository(config.app, config.authUidProvider);
+    this.modelResolver =
+      config.modelResolver ??
+      (() => ({ primary: 'gemini-3.5-flash-lite', fallback: 'gemini-3.8-flash' }));
   }
 
   private getChromeLanguageModel(): ChromeLanguageModelGlobal | null {
@@ -294,97 +327,79 @@ export class ClearSightHybridClient {
     return g.LanguageModel ?? g.ai?.languageModel ?? null;
   }
 
-  private async runWarmLocalNano(promptPayload: string): Promise<EdgeControlVerdictItem[] | null> {
-    // Path A: Warm cloned Chrome Prompt API session for ~180-350ms latency
+  private async runWarmLocalNano(
+    promptPayload: string,
+    fallbackOffer: OfferPricingContext,
+  ): Promise<{ controls: EdgeControlVerdictItem[]; extractedOffer: EdgeExtractedOfferSummary } | null> {
     const lm = this.getChromeLanguageModel();
-    if (lm && typeof lm.create === 'function') {
-      if (!this.warmNanoRootSession) {
-        this.warmNanoRootSession = await lm.create({
-          expectedInputs: [{ type: 'text', languages: ['en'] }],
-          expectedOutputs: [{ type: 'text', languages: ['en'] }],
-          initialPrompts: [{ role: 'system', content: [{ type: 'text', value: EDGE_SHIELD_SYSTEM_PROMPT }] }],
-        });
-      }
-      const session =
-        typeof this.warmNanoRootSession.clone === 'function'
-          ? await this.warmNanoRootSession.clone()
-          : this.warmNanoRootSession;
-      try {
-        const raw = await session.prompt(promptPayload, {
-          responseConstraint: PLAIN_EDGE_JSON_SCHEMA,
-          omitResponseConstraintInput: true,
-        });
-        const parsed = JSON.parse(raw) as { controls: EdgeControlVerdictItem[] };
-        return parsed.controls;
-      } finally {
-        if (session !== this.warmNanoRootSession && typeof session.destroy === 'function') {
-          session.destroy();
-        }
-      }
-    }
+    if (!lm || typeof lm.create !== 'function') return null;
 
-    // Path B: Official @firebase/ai ONLY_ON_DEVICE GenerativeModel
-    if (this.ai) {
-      const edgeModel = getGenerativeModel(this.ai, {
-        mode: InferenceMode.ONLY_ON_DEVICE,
-        onDeviceParams: {
-          createOptions: {
-            expectedInputs: [{ type: 'text', languages: ['en'] }],
-            expectedOutputs: [{ type: 'text', languages: ['en'] }],
-            initialPrompts: [{ role: 'system', content: [{ type: 'text', value: EDGE_SHIELD_SYSTEM_PROMPT }] }],
-          },
-          promptOptions: {
-            responseConstraint: PLAIN_EDGE_JSON_SCHEMA,
-            ...({ omitResponseConstraintInput: true } as Record<string, unknown>),
-          },
-        },
+    if (!this.warmNanoRootSession) {
+      this.warmNanoRootSession = await lm.create({
+        expectedInputs: [{ type: 'text', languages: ['en'] }],
+        expectedOutputs: [{ type: 'text', languages: ['en'] }],
+        initialPrompts: [
+          { role: 'system', content: [{ type: 'text', value: EDGE_SHIELD_SYSTEM_PROMPT }] },
+        ],
       });
-      const res = await edgeModel.generateContent(promptPayload);
-      const parsed = JSON.parse(res.response.text()) as { controls: EdgeControlVerdictItem[] };
-      return parsed.controls;
     }
 
-    return null;
+    const session =
+      typeof this.warmNanoRootSession.clone === 'function'
+        ? await this.warmNanoRootSession.clone()
+        : this.warmNanoRootSession;
+
+    try {
+      const raw = await session.prompt(promptPayload, {
+        responseConstraint: PLAIN_EDGE_JSON_SCHEMA,
+        omitResponseConstraintInput: true,
+      });
+      return parseAndValidateEdgeJson(raw, fallbackOffer);
+    } finally {
+      if (session !== this.warmNanoRootSession && typeof session.destroy === 'function') {
+        session.destroy();
+      }
+    }
   }
 
   /**
-   * Stage 1: On-Device UI Shield (`PREFER_ON_DEVICE` resilient default + `ONLY_ON_DEVICE` air-gap).
+   * Stage 1: On-Device UI Shield (`PREFER_ON_DEVICE` default + `ONLY_ON_DEVICE` air-gap).
    */
   public async runEdgeUiShield(
     cluster: ControlClusterSnapshot,
     modePref: HybridModePreference = 'prefer_on_device',
   ): Promise<EdgeShieldReport> {
-    if (this.inFlightShield) return this.inFlightShield;
+    const compactControls = cluster.controls.map((c) => ({
+      controlId: c.controlId,
+      role: c.role,
+      text: scrubPersonalIdentifiers(c.visibleText).sanitizedText,
+      areaRatio: c.areaRatioVsLargest,
+      contrast: c.wcagContrastMin,
+      checked: c.defaultChecked,
+    }));
+    const promptPayload = `Offer heading: ${scrubPersonalIdentifiers(cluster.containerHeading).sanitizedText}\nControls:\n${JSON.stringify(compactControls)}`;
+    const dedupeKey = `${modePref}:${promptPayload}`;
+
+    const existing = this.inFlightByKey.get(dedupeKey);
+    if (existing) return existing;
 
     const task = (async (): Promise<EdgeShieldReport> => {
       const t0 = performance.now();
-      const compactControls = cluster.controls.map((c) => ({
-        controlId: c.controlId,
-        role: c.role,
-        text: scrubPersonalIdentifiers(c.visibleText).sanitizedText,
-        areaRatio: c.areaRatioVsLargest,
-        contrast: c.wcagContrastMin,
-        checked: c.defaultChecked,
-      }));
-      const promptPayload = `Decode UI controls:\n${JSON.stringify(compactControls)}`;
+      const equalSizeCssBlind = hasEqualSizeConfirmshamingGeometry(cluster.controls);
 
-      const buttonControls = cluster.controls.filter((c) => c.role !== 'checkbox');
-      const equalSizeCssBlind =
-        buttonControls.length >= 2 &&
-        Math.abs(buttonControls[0].areaRatioVsLargest - buttonControls[1].areaRatioVsLargest) < 0.08 &&
-        buttonControls.every((b) => b.wcagContrastMin >= 4.5);
-
-      // 1. Always attempt genuine on-device Chrome Gemini Nano first (0 bytes egress!)
+      // 1. Warm cloned Chrome Gemini Nano session (0 network bytes)
       try {
-        const localVerdicts = await this.runWarmLocalNano(promptPayload);
-        if (localVerdicts && localVerdicts.length > 0) {
+        const localOut = await this.runWarmLocalNano(promptPayload, cluster.extractedOffer);
+        if (localOut) {
           return {
-            controls: localVerdicts,
+            controls: localOut.controls,
+            extractedOffer: localOut.extractedOffer,
             equalSizeCssBlindDetected: equalSizeCssBlind,
             meta: {
               inferenceSource: 'on_device',
               latencyMs: Math.max(1, Math.round(performance.now() - t0)),
-              zeroBytesSent: true,
+              zeroNetworkBytes: true,
+              zeroPrivateInputsRead: true,
             },
           };
         }
@@ -392,104 +407,183 @@ export class ClearSightHybridClient {
         this.warmNanoRootSession = null;
       }
 
-      // 2. If user enabled `prefer_on_device` and cloud is configured, run sanitized public labels via Firebase AI Logic
+      // 2. Official @firebase/ai PREFER_ON_DEVICE / ONLY_IN_CLOUD fallback when modePref === 'prefer_on_device'
       if (modePref === 'prefer_on_device' && this.ai) {
+        assertZeroPiiEgress(promptPayload);
+        const { primary } = this.modelResolver();
         try {
-          assertZeroPiiEgress(promptPayload);
-          const cloudShieldModel: GenerativeModel = getGenerativeModel(this.ai, {
-            mode: InferenceMode.ONLY_IN_CLOUD,
+          const preferModel: GenerativeModel = getGenerativeModel(this.ai, {
+            mode: InferenceMode.PREFER_ON_DEVICE,
+            onDeviceParams: {
+              createOptions: {
+                expectedInputs: [{ type: 'text', languages: ['en'] }],
+                expectedOutputs: [{ type: 'text', languages: ['en'] }],
+                initialPrompts: [
+                  { role: 'system', content: [{ type: 'text', value: EDGE_SHIELD_SYSTEM_PROMPT }] },
+                ],
+              },
+              promptOptions: {
+                responseConstraint: PLAIN_EDGE_JSON_SCHEMA,
+                ...({ omitResponseConstraintInput: true } as Record<string, unknown>),
+              },
+            },
             inCloudParams: {
-              model: this.primaryCloudModelName,
+              model: primary,
               systemInstruction: EDGE_SHIELD_SYSTEM_PROMPT,
               generationConfig: {
                 responseMimeType: 'application/json',
-                responseSchema: CLOUD_SHIELD_SCHEMA,
+                responseJsonSchema: PLAIN_EDGE_JSON_SCHEMA,
               },
             },
           });
-          const res = await cloudShieldModel.generateContent(promptPayload);
-          const parsed = JSON.parse(res.response.text()) as { controls: EdgeControlVerdictItem[] };
-          const src =
-            res.response.inferenceSource === InferenceSource.ON_DEVICE ? 'on_device' : 'in_cloud';
-          return {
-            controls: parsed.controls,
-            equalSizeCssBlindDetected: equalSizeCssBlind,
-            meta: {
-              inferenceSource: src,
-              latencyMs: Math.max(1, Math.round(performance.now() - t0)),
-              zeroBytesSent: true, // Protected form inputs were never read
-            },
-          };
+          const res = await preferModel.generateContent(promptPayload);
+          const validated = parseAndValidateEdgeJson(res.response.text(), cluster.extractedOffer);
+          if (validated) {
+            const isLocal = res.response.inferenceSource === InferenceSource.ON_DEVICE;
+            return {
+              controls: validated.controls,
+              extractedOffer: validated.extractedOffer,
+              equalSizeCssBlindDetected: equalSizeCssBlind,
+              meta: {
+                inferenceSource: isLocal ? 'on_device' : 'in_cloud',
+                latencyMs: Math.max(1, Math.round(performance.now() - t0)),
+                zeroNetworkBytes: isLocal,
+                zeroPrivateInputsRead: true,
+              },
+            };
+          }
         } catch {
-          // Fall through to deterministic optical salience fallback if offline
+          // If Chrome's local Nano crashed with NotSupportedError inside PREFER_ON_DEVICE, retry pure cloud
+          try {
+            const cloudModel: GenerativeModel = getGenerativeModel(this.ai, {
+              mode: InferenceMode.ONLY_IN_CLOUD,
+              inCloudParams: {
+                model: primary,
+                systemInstruction: EDGE_SHIELD_SYSTEM_PROMPT,
+                generationConfig: {
+                  responseMimeType: 'application/json',
+                  responseJsonSchema: PLAIN_EDGE_JSON_SCHEMA,
+                },
+              },
+            });
+            const res = await cloudModel.generateContent(promptPayload);
+            const validated = parseAndValidateEdgeJson(res.response.text(), cluster.extractedOffer);
+            if (validated) {
+              return {
+                controls: validated.controls,
+                extractedOffer: validated.extractedOffer,
+                equalSizeCssBlindDetected: equalSizeCssBlind,
+                meta: {
+                  inferenceSource: 'in_cloud',
+                  latencyMs: Math.max(1, Math.round(performance.now() - t0)),
+                  zeroNetworkBytes: false,
+                  zeroPrivateInputsRead: true,
+                },
+              };
+            }
+          } catch {
+            // Offline fallback below
+          }
         }
       }
 
-      // 3. Strict offline / unconfigured fallback
       return buildOpticalFallbackShieldReport(
         cluster,
         Math.max(1, Math.round(performance.now() - t0)),
       );
     })();
 
-    this.inFlightShield = task;
+    this.inFlightByKey.set(dedupeKey, task);
     try {
       return await task;
     } finally {
-      this.inFlightShield = null;
+      this.inFlightByKey.delete(dedupeKey);
     }
   }
 
   /**
    * Stage 2: Cloud Contract Actuary (`ONLY_IN_CLOUD` Gemini Flash + Python `decimal.Decimal`).
-   * Supports inline/pasted Terms text, `.pdf` binary `inlineData`, and `urlContext` retrieval.
+   * Supports 4-tier Terms acquisition: inline text, cross-origin HTML `inlineData`, scrubbed PDF `inlineData`, and `urlContext`.
    */
   public async runCloudContractActuary(params: {
     offer: OfferPricingContext;
     rawTermsText: string;
     externalTermsUrl?: string | null;
     pdfBase64NoPrefix?: string | null;
+    htmlBase64NoPrefix?: string | null;
     forceFreshCloud?: boolean;
   }): Promise<CloudContractActuaryReport> {
-    const { offer, rawTermsText, externalTermsUrl, pdfBase64NoPrefix, forceFreshCloud } = params;
+    const {
+      offer,
+      rawTermsText,
+      externalTermsUrl,
+      pdfBase64NoPrefix,
+      htmlBase64NoPrefix,
+      forceFreshCloud,
+    } = params;
 
-    // 1. Scrub any accidental personal identifiers from user-pasted terms & verify zero PII egress
-    const scrubbed = scrubPersonalIdentifiers(rawTermsText);
-    const keyBasis = pdfBase64NoPrefix
-      ? `pdf:${pdfBase64NoPrefix.slice(0, 512)}:${pdfBase64NoPrefix.length}`
-      : scrubbed.sanitizedText || externalTermsUrl || 'empty';
+    const scrubbedText = scrubPersonalIdentifiers(rawTermsText);
+    let combinedScrubbedTerms = scrubbedText.sanitizedText;
+    const allRedactedSpans = [...scrubbedText.redactedSpans];
+    let safePdfInlineBase64: string | null = null;
+
+    if (pdfBase64NoPrefix) {
+      const pdfAudit = inspectAndScrubPdfPayload(pdfBase64NoPrefix);
+      allRedactedSpans.push(...pdfAudit.redactedSpans);
+      if (pdfAudit.allowRawPdfInlineData) {
+        safePdfInlineBase64 = pdfBase64NoPrefix;
+      } else {
+        combinedScrubbedTerms = `${combinedScrubbedTerms}\n${pdfAudit.scrubbedExtractedText}`.trim();
+      }
+    }
+
+    const fullBinaryDigest = pdfBase64NoPrefix
+      ? await sha256Hex(`pdf:${pdfBase64NoPrefix}`)
+      : htmlBase64NoPrefix
+        ? await sha256Hex(`html:${htmlBase64NoPrefix}`)
+        : '';
+
+    const keyBasis = fullBinaryDigest
+      ? `${fullBinaryDigest}:${combinedScrubbedTerms}`
+      : combinedScrubbedTerms || externalTermsUrl || 'empty';
     const cacheKey = await computeCompositeActuaryKey(keyBasis, offer);
 
-    // 2. Check Cloud Firestore crowd-shield cache first (<80ms hit) unless forced fresh
     if (!forceFreshCloud) {
       const cached = await this.repository.getCachedActuaryReport(cacheKey);
       if (cached) return cached;
     }
 
     if (!this.ai) {
-      throw new Error('Firebase AI Logic is not configured; check .env.local VITE_FIREBASE_* keys.');
+      throw new Error('Firebase AI Logic is not configured; check VITE_FIREBASE_* keys.');
     }
 
-    const promptText = buildCloudActuaryPrompt(offer, scrubbed.sanitizedText, externalTermsUrl);
-    assertZeroPiiEgress(promptText, scrubbed.redactedSpans);
+    const promptText = buildCloudActuaryPrompt(offer, combinedScrubbedTerms, externalTermsUrl);
+    assertZeroPiiEgress(promptText, allRedactedSpans);
 
-    const needsUrlContext =
-      Boolean(externalTermsUrl) && scrubbed.sanitizedText.trim().length < 240 && !pdfBase64NoPrefix;
-
-    const tools = needsUrlContext
+    const tools = externalTermsUrl
       ? [{ urlContext: {} }, { codeExecution: {} }]
       : [{ codeExecution: {} }];
 
     const requestParts: Array<string | Part> = [promptText];
-    if (pdfBase64NoPrefix) {
+    if (safePdfInlineBase64) {
       requestParts.push({
         type: 'inlineData',
         inlineData: {
           mimeType: 'application/pdf',
-          data: pdfBase64NoPrefix,
+          data: safePdfInlineBase64,
+        },
+      });
+    } else if (htmlBase64NoPrefix) {
+      requestParts.push({
+        type: 'inlineData',
+        inlineData: {
+          mimeType: 'text/html',
+          data: htmlBase64NoPrefix,
         },
       });
     }
+
+    const { primary, fallback } = this.modelResolver();
 
     const invokeWithModel = async (modelName: string): Promise<CloudContractActuaryReport> => {
       const t0 = performance.now();
@@ -502,12 +596,7 @@ export class ClearSightHybridClient {
       });
       const result = await model.generateContent(requestParts);
       const latencyMs = Math.max(1, Math.round(performance.now() - t0));
-      const rawParts =
-        (
-          result.response as unknown as {
-            candidates?: Array<{ content?: { parts?: RawCandidatePart[] } }>;
-          }
-        ).candidates?.[0]?.content?.parts ?? [];
+      const rawParts = extractRawPartsFromResponse(result.response as object);
       const src =
         result.response.inferenceSource === InferenceSource.ON_DEVICE ? 'on_device' : 'in_cloud';
 
@@ -523,20 +612,17 @@ export class ClearSightHybridClient {
 
     let verifiedReport: CloudContractActuaryReport;
     try {
-      verifiedReport = await invokeWithModel(this.primaryCloudModelName);
+      verifiedReport = await invokeWithModel(primary);
     } catch (err: unknown) {
       const msg = String((err as Error)?.message ?? '');
       if (/404|429|500|503|quota|not found/i.test(msg)) {
-        verifiedReport = await invokeWithModel(this.fallbackCloudModelName);
+        verifiedReport = await invokeWithModel(fallback);
       } else {
         throw err;
       }
     }
 
-    // Asynchronously persist verified report to Cloud Firestore crowd-shield ledger
     void this.repository.saveVerifiedActuaryReport(verifiedReport);
     return verifiedReport;
   }
 }
-
-export const sharedHybridClient = new ClearSightHybridClient();

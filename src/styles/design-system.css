@@ -192,57 +192,48 @@ select {
 }
 
 .cs-omni-bar {
-  width: 520px;
+  width: 536px;
   max-width: 100%;
   min-height: 48px;
   background: var(--surface);
   border: 1.5px solid #D5D7DD;
   border-radius: 12px;
-  padding: 5px 6px 5px 14px;
+  padding: 4px 6px 4px 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   box-shadow: 0 4px 14px rgba(18, 19, 22, 0.03);
 }
 
-.cs-omni-summary {
+.cs-omni-input {
   flex: 1;
   min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
   font-size: 14px;
   font-weight: 500;
-  color: var(--ink-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  color: var(--ink);
 }
 
-.cs-seat-stepper {
+.cs-omni-input::placeholder {
+  color: var(--ink-muted);
+}
+
+.cs-omni-pdf-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  background: var(--subtle);
-  padding: 4px 8px;
+  gap: 5px;
+  padding: 6px 10px;
   border-radius: 8px;
+  background: var(--subtle);
+  color: var(--ink-secondary);
   font-size: 13.5px;
   font-weight: 600;
-  color: var(--ink);
-  flex-shrink: 0;
-}
-
-.cs-seat-btn {
-  width: 22px;
-  height: 22px;
-  border-radius: 5px;
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--ink);
-  font-size: 14px;
-  font-weight: 700;
-  line-height: 1;
   cursor: pointer;
-  display: grid;
-  place-items: center;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .cs-primary-btn {
@@ -438,13 +429,13 @@ select {
   flex-shrink: 0;
 }
 
-/* Deceptive Loud CTA vs Muted X-Ray CTA */
+/* Deceptive Loud CTA vs Muted X-Ray CTA (#2563EB -> #6D28D9 clears 5.17:1 WCAG AA with #FFF) */
 .cs-loud-cta {
   width: 100%;
   min-height: 50px;
   border-radius: 11px;
   border: none;
-  background: linear-gradient(135deg, #3B82F6 0%, #7C3AED 100%);
+  background: linear-gradient(135deg, #2563EB 0%, #6D28D9 100%);
   color: #FFFFFF;
   font-family: var(--font-display);
   font-size: 16px;
@@ -854,10 +845,10 @@ select {
 .cs-sp-shell {
   min-height: 100vh;
   width: 100%;
-  max-width: 440px;
+  max-width: 408px;
   margin: 0 auto;
   background: var(--paper);
-  padding: 20px 20px;
+  padding: 18px 18px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;

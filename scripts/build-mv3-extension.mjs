@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 /**
- * Builds the standalone Chrome MV3 Extension (`dist-ext/`) and packages
- * `clearsight-mv3-extension.zip` into both `handoff/` and `dist/` (for 1-click Web download).
+ * Builds the standalone Chrome MV3 Extension (`dist-ext/`) with ZERO remote-script URLs
+ * (`firebase/auth/web-extension` isolated from Web App Check) and packages `clearsight-mv3-extension.zip`.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { build } from 'vite';
+import react from '@vitejs/plugin-react';
 import { zipSync } from 'fflate';
 
 const ROOT = process.cwd();
@@ -45,10 +46,9 @@ function generateCrispLensIconPng(size) {
 
   for (let y = 0; y < size; y++) {
     const rowOffset = y * (size * 4 + 1);
-    raw[rowOffset] = 0; // Filter type 0
+    raw[rowOffset] = 0;
     for (let x = 0; x < size; x++) {
       const px = rowOffset + 1 + x * 4;
-      // Rounded square mask
       const dx = Math.max(Math.abs(x - center) - (size / 2 - cornerR), 0);
       const dy = Math.max(Math.abs(y - center) - (size / 2 - cornerR), 0);
       if (Math.hypot(dx, dy) > cornerR) {
@@ -64,19 +64,16 @@ function generateCrispLensIconPng(size) {
       const inPupil = dist <= innerR;
 
       if (inPupil) {
-        // Forest Jade #0D7A5F core
         raw[px] = 13;
         raw[px + 1] = 122;
         raw[px + 2] = 95;
         raw[px + 3] = 255;
       } else if (onRing) {
-        // Crisp Paper #FFFFFF ring
         raw[px] = 255;
         raw[px + 1] = 255;
         raw[px + 2] = 255;
         raw[px + 3] = 255;
       } else {
-        // Ink #121316 background
         raw[px] = 18;
         raw[px + 1] = 19;
         raw[px + 2] = 22;
@@ -88,11 +85,8 @@ function generateCrispLensIconPng(size) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(size, 0);
   ihdr.writeUInt32BE(size, 4);
-  ihdr[8] = 8; // 8-bit
-  ihdr[9] = 6; // RGBA
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
+  ihdr[8] = 8;
+  ihdr[9] = 6;
 
   return Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
@@ -128,29 +122,57 @@ function collectFilesForZip(baseDir, relPrefix = '', map = {}) {
   return map;
 }
 
+function assertZeroMv3RemoteScriptUrls(dir) {
+  const banned = [
+    /apis\.google\.com\/js\/api\.js/,
+    /google\.com\/recaptcha\/enterprise\.js/,
+    /fonts\.googleapis\.com/,
+  ];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      assertZeroMv3RemoteScriptUrls(full);
+    } else if (/\.(js|html)$/.test(entry.name)) {
+      const txt = fs.readFileSync(full, 'utf8');
+      for (const re of banned) {
+        if (re.test(txt)) {
+          throw new Error(`MV3 remote-code policy violation in ${entry.name}: matched ${re}`);
+        }
+      }
+    }
+  }
+}
+
 async function main() {
   // 1. Ensure crisp icons exist in public/icons
   fs.mkdirSync(PUBLIC_ICONS, { recursive: true });
   for (const sz of [16, 32, 48, 128]) {
-    const iconPath = path.join(PUBLIC_ICONS, `icon-${sz}.png`);
-    fs.writeFileSync(iconPath, generateCrispLensIconPng(sz));
+    fs.writeFileSync(path.join(PUBLIC_ICONS, `icon-${sz}.png`), generateCrispLensIconPng(sz));
+  }
+  if (fs.existsSync(DIST_WEB)) {
+    copyDirRecursive(PUBLIC_ICONS, path.join(DIST_WEB, 'icons'));
   }
 
-  if (!fs.existsSync(DIST_WEB)) {
-    throw new Error('dist/ missing — run `npm run build` before `npm run build:ext`.');
-  }
-
-  // 2. Prepare clean dist-ext/
+  // 2. Build clean MV3 Side Panel (`sidepanel.html` -> `dist-ext/`) isolated from Web App Check
   fs.rmSync(DIST_EXT, { recursive: true, force: true });
-  fs.mkdirSync(DIST_EXT, { recursive: true });
+  await build({
+    configFile: false,
+    logLevel: 'warn',
+    plugins: [react()],
+    base: './',
+    build: {
+      emptyOutDir: true,
+      outDir: DIST_EXT,
+      target: 'es2022',
+      rollupOptions: {
+        input: {
+          sidepanel: path.join(ROOT, 'sidepanel.html'),
+        },
+      },
+    },
+  });
 
-  // Copy built sidepanel.html + assets + icons
-  fs.copyFileSync(path.join(DIST_WEB, 'sidepanel.html'), path.join(DIST_EXT, 'sidepanel.html'));
-  if (fs.existsSync(path.join(DIST_WEB, 'assets'))) {
-    copyDirRecursive(path.join(DIST_WEB, 'assets'), path.join(DIST_EXT, 'assets'));
-  }
   copyDirRecursive(PUBLIC_ICONS, path.join(DIST_EXT, 'icons'));
-  copyDirRecursive(PUBLIC_ICONS, path.join(DIST_WEB, 'icons'));
 
   // 3. Bundle self-contained MV3 background.js & contentScript.js
   for (const entry of [
@@ -160,6 +182,7 @@ async function main() {
     await build({
       configFile: false,
       logLevel: 'warn',
+      publicDir: false,
       build: {
         emptyOutDir: false,
         outDir: DIST_EXT,
@@ -223,15 +246,17 @@ async function main() {
 
   fs.writeFileSync(path.join(DIST_EXT, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
 
-  // 5. Package clearsight-mv3-extension.zip into handoff/ and dist/
+  // 5. Hard MV3 zero-remote-code compliance audit
+  assertZeroMv3RemoteScriptUrls(DIST_EXT);
+
+  // 6. Package clearsight-mv3-extension.zip into handoff/
   const zipEntries = collectFilesForZip(DIST_EXT);
   const zipped = zipSync(zipEntries, { level: 9 });
   fs.mkdirSync(HANDOFF_DIR, { recursive: true });
   fs.writeFileSync(path.join(HANDOFF_DIR, 'clearsight-mv3-extension.zip'), zipped);
-  fs.writeFileSync(path.join(DIST_WEB, 'clearsight-mv3-extension.zip'), zipped);
 
   console.log(
-    `[build-mv3-extension] Built dist-ext/ (${Object.keys(zipEntries).length} files) and clearsight-mv3-extension.zip (${zipped.byteLength} bytes).`,
+    `[build-mv3-extension] Verified MV3 zero-remote-code & packaged dist-ext/ (${Object.keys(zipEntries).length} files, ${zipped.byteLength} bytes).`,
   );
 }
 

@@ -1,50 +1,37 @@
 /**
- * Cloud Firestore Crowd-Shield Actuary Cache & Anonymous Auth Repository
- * (SPEC-CLEARSIGHT-V2 §2.3 & §4.2).
+ * Cloud Firestore Crowd-Shield Actuary Cache Repository (SPEC-CLEARSIGHT-V2 §2.3 & §4.2).
  *
- * Uses `firebase/auth/web-extension` safely when running inside `chrome-extension://`
- * (preventing MV3 remote-script / window errors) and standard `firebase/auth` on Web.
+ * Accepts an injected `authUidProvider` so Web bundles standard `firebase/auth` while the
+ * Chrome MV3 Side Panel bundles `firebase/auth/web-extension` with zero remote-script URLs.
  */
 import type { FirebaseApp } from 'firebase/app';
 import { getFirestore, doc, getDoc, setDoc, type Firestore } from 'firebase/firestore';
-import type { CloudContractActuaryReport, HybridModePreference } from './types.ts';
+import type { CloudContractActuaryReport } from './types.ts';
 
-const PREFS_STORAGE_KEY = 'clearsight_prefs_v2';
+export type AuthUidProvider = () => Promise<string | null>;
 
-export interface LocalUserPrefs {
-  hybridMode: HybridModePreference;
-}
-
-export function loadLocalPrefs(): LocalUserPrefs {
-  try {
-    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(PREFS_STORAGE_KEY) : null;
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<LocalUserPrefs>;
-      if (parsed.hybridMode === 'only_on_device' || parsed.hybridMode === 'prefer_on_device') {
-        return { hybridMode: parsed.hybridMode };
-      }
-    }
-  } catch {
-    // Ignore storage restriction errors in sandboxed contexts
-  }
-  return { hybridMode: 'prefer_on_device' };
-}
-
-export function saveLocalPrefs(prefs: LocalUserPrefs): void {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
-    }
-  } catch {
-    // Non-blocking local preference write
-  }
+function isValidCachedActuaryDoc(raw: unknown): raw is CloudContractActuaryReport & { schemaVersion: number } {
+  if (!raw || typeof raw !== 'object') return false;
+  const r = raw as Record<string, unknown>;
+  return (
+    r.schemaVersion === 2 &&
+    typeof r.cacheKey === 'string' &&
+    typeof r.ambushLiabilityAmount === 'number' &&
+    Number.isFinite(r.ambushLiabilityAmount) &&
+    typeof r.annualMaxExposure === 'number' &&
+    Number.isFinite(r.annualMaxExposure) &&
+    typeof r.smokingGunQuote === 'string'
+  );
 }
 
 export class FirestoreActuaryRepository {
   private db: Firestore | null = null;
-  private authPromise: Promise<string | null> | null = null;
+  private inFlightAuth: Promise<string | null> | null = null;
 
-  public constructor(private readonly app: FirebaseApp | null) {
+  public constructor(
+    app: FirebaseApp | null,
+    private readonly authUidProvider?: AuthUidProvider,
+  ) {
     if (app) {
       try {
         this.db = getFirestore(app);
@@ -55,32 +42,24 @@ export class FirestoreActuaryRepository {
   }
 
   public async ensureAnonymousAuth(): Promise<string | null> {
-    if (!this.app) return null;
-    if (this.authPromise) return this.authPromise;
+    if (!this.authUidProvider) return null;
+    if (this.inFlightAuth) return this.inFlightAuth;
 
-    this.authPromise = (async () => {
+    const task = (async (): Promise<string | null> => {
       try {
-        const isExtension =
-          typeof location !== 'undefined' && location.protocol === 'chrome-extension:';
-        if (isExtension) {
-          const extAuthMod = await import('firebase/auth/web-extension');
-          const auth = extAuthMod.getAuth(this.app!);
-          if (auth.currentUser) return auth.currentUser.uid;
-          const cred = await extAuthMod.signInAnonymously(auth);
-          return cred.user.uid;
-        } else {
-          const webAuthMod = await import('firebase/auth');
-          const auth = webAuthMod.getAuth(this.app!);
-          if (auth.currentUser) return auth.currentUser.uid;
-          const cred = await webAuthMod.signInAnonymously(auth);
-          return cred.user.uid;
+        const uid = await this.authUidProvider!();
+        if (!uid) {
+          this.inFlightAuth = null;
         }
+        return uid;
       } catch {
+        this.inFlightAuth = null;
         return null;
       }
     })();
 
-    return this.authPromise;
+    this.inFlightAuth = task;
+    return task;
   }
 
   public async getCachedActuaryReport(
@@ -91,16 +70,15 @@ export class FirestoreActuaryRepository {
     try {
       const snap = await getDoc(doc(this.db, 'terms_audits', compositeHash));
       if (!snap.exists()) return null;
-      const data = snap.data() as CloudContractActuaryReport & { schemaVersion?: number };
-      if (data.schemaVersion !== 2 || typeof data.ambushLiabilityAmount !== 'number') {
-        return null;
-      }
+      const rawData: unknown = snap.data();
+      if (!isValidCachedActuaryDoc(rawData)) return null;
       return {
-        ...data,
+        ...rawData,
+        windowUnit: rawData.windowUnit ?? 'days',
         meta: {
           inferenceSource: 'firestore_cache',
           latencyMs: Math.max(1, Math.round(performance.now() - t0)),
-          modelUsed: data.meta?.modelUsed || 'firestore-crowd-cache',
+          modelUsed: rawData.meta?.modelUsed || 'firestore-crowd-cache',
         },
       };
     } catch {
@@ -119,7 +97,7 @@ export class FirestoreActuaryRepository {
         createdAtMs: Date.now(),
       });
     } catch {
-      // Create-only rule safely rejects duplicate writes if another client already cached this hash
+      // Create-only rule safely ignores duplicate writes if already cached
     }
   }
 }

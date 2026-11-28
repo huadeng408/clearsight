@@ -1,6 +1,8 @@
 node_modules/
 dist/
-.env
-.env.production
+dist-ext/
+*.zip
 *.log
 .DS_Store
+.env.local
+.env.*.local

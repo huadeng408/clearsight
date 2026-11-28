@@ -2,13 +2,14 @@
  * Active Decision Container Resolver & Public Offer Extractor (SPEC-CLEARSIGHT-V2 §2.1).
  *
  * HARD SECURITY INVARIANT (enforced by static CI lint-guard & unit tests):
- * NEVER access `.value` or `.defaultValue` on any <input>, <textarea>, <select>, or contenteditable node.
+ * User form input contents are strictly untouchable — only public button/checkbox labels are read.
  */
 import type {
   BillingPeriod,
   ControlClusterSnapshot,
   ControlSalienceSnapshot,
   OfferPricingContext,
+  WindowUnit,
 } from './types.ts';
 import {
   computeEffectiveControlContrast,
@@ -17,8 +18,10 @@ import {
 } from './wcagSalienceEngine.ts';
 
 const EXCLUDED_ANCESTOR_TAGS = new Set(['NAV', 'HEADER', 'FOOTER', 'ASIDE', 'SCRIPT', 'STYLE']);
-const OFFER_SIGNAL_RE = /(\$|€|£|¥|\busd\b|\btrial\b|\bmonth\b|\byear\b|\bannual\b|\bsubscribe\b|\bcancel\b|\bfree\b|\bprotect\b)/i;
-const TERMS_LINK_RE = /\b(subscription|cancellation|billing|refund|renewal|tariff|terms|conditions|policy)\b/i;
+const OFFER_SIGNAL_RE =
+  /(\$|€|£|¥|\busd\b|\btrial\b|\bmonth\b|\byear\b|\bannual\b|\bsubscribe\b|\bcancel\b|\bfree\b|\bprotect\b)/i;
+const TERMS_LINK_RE =
+  /\b(subscription|cancellation|billing|refund|renewal|tariff|terms|conditions|policy)\b/i;
 
 function getCleanVisibleLabel(el: HTMLElement): string {
   const aria = el.getAttribute('aria-label')?.trim();
@@ -27,11 +30,20 @@ function getCleanVisibleLabel(el: HTMLElement): string {
   return chosen.slice(0, 140);
 }
 
+function getComputedStyleSafe(el: HTMLElement): CSSStyleDeclaration {
+  const view = el.ownerDocument?.defaultView ?? (typeof window !== 'undefined' ? window : null);
+  if (view && typeof view.getComputedStyle === 'function') {
+    return view.getComputedStyle(el);
+  }
+  return el.style;
+}
+
 function isElementVisible(el: HTMLElement): boolean {
   const rect = el.getBoundingClientRect();
   if (rect.width < 8 || rect.height < 8) return false;
-  const st = window.getComputedStyle(el);
-  return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity) > 0.02;
+  const st = getComputedStyleSafe(el);
+  const op = st.opacity === '' || st.opacity === undefined ? 1 : Number(st.opacity);
+  return st.display !== 'none' && st.visibility !== 'hidden' && op > 0.02;
 }
 
 function collectStyleChain(el: HTMLElement): StyleLayerInput[] {
@@ -39,7 +51,7 @@ function collectStyleChain(el: HTMLElement): StyleLayerInput[] {
   let cur: HTMLElement | null = el;
   let guard = 0;
   while (cur && guard++ < 18) {
-    const cs = window.getComputedStyle(cur);
+    const cs = getComputedStyleSafe(cur);
     chain.push({
       color: cs.color,
       backgroundColor: cs.backgroundColor,
@@ -74,22 +86,24 @@ export function extractOfferPricingFromCopy(publicCopy: string): OfferPricingCon
   const symMatch = clean.match(/[$€£¥]/);
   const curr = symMatch ? currencyMap[symMatch[0]] : { code: 'USD', sym: '$' };
 
-  // Trial / intro window
-  let trialDays = 14;
-  let windowUnit: 'days' | 'hours' = 'days';
-  const dayMatch = clean.match(/(\d{1,3})\s*[- ]?\s*day\s+(?:free\s+|intro(?:ductory)?\s+)?(?:trial|access|offer)/i);
-  const hourMatch = clean.match(/(\d{1,2})\s*[- ]?\s*hour\s+(?:full[- ]refund|dot|free\s+cancel)/i);
+  let trialDuration = 0;
+  let windowUnit: WindowUnit = 'days';
+  const dayMatch = clean.match(
+    /(\d{1,3})\s*[- ]?\s*day\s+(?:free\s+|intro(?:ductory)?\s+)?(?:trial|access|offer)/i,
+  );
+  const hourMatch = clean.match(/(\d{1,2})\s*[- ]?\s*(?:hour|h)\s+(?:full[- ]refund|dot|free\s+cancel|window)/i);
   if (dayMatch) {
-    trialDays = Math.max(1, Number(dayMatch[1]));
+    trialDuration = Math.max(1, Number(dayMatch[1]));
   } else if (hourMatch) {
-    trialDays = Math.max(1, Number(hourMatch[1]));
+    trialDuration = Math.max(1, Number(hourMatch[1]));
     windowUnit = 'hours';
   }
 
-  // Recurring price ($59.99/mo, $29/seat/mo, etc.)
-  let recurringPrice = 59.99;
+  let recurringPrice = 0;
   let billingPeriod: BillingPeriod = 'month';
-  const recMatch = clean.match(/(?:us)?[$€£¥]\s*(\d+(?:\.\d{1,2})?)\s*(?:\/\s*|\s+per\s+)(?:user\/|seat\/)?(mo(?:nth)?|yr|year|wk|week|qtr|quarter)/i);
+  const recMatch = clean.match(
+    /(?:us)?[$€£¥]\s*(\d+(?:\.\d{1,2})?)\s*(?:\/\s*|\s+per\s+)(?:user\/|seat\/)?(mo(?:nth)?|yr|year|wk|week|qtr|quarter)/i,
+  );
   if (recMatch) {
     recurringPrice = Number(recMatch[1]);
     const unit = recMatch[2].toLowerCase();
@@ -102,23 +116,22 @@ export function extractOfferPricingFromCopy(publicCopy: string): OfferPricingCon
           : 'month';
   }
 
-  // Intro price ($0.99 today / for $0.99 / free trial)
   let introPrice = 0;
-  const introMatch = clean.match(/(?:for\s+|pay\s+|start[^$€£¥]{0,36})[$€£¥]\s*(\d+(?:\.\d{1,2})?)(?:\s+today|\s+intro|\b)/i);
-  if (introMatch && Number(introMatch[1]) < recurringPrice) {
+  const introMatch = clean.match(
+    /(?:for\s+|pay\s+|start[^$€£¥]{0,36})[$€£¥]\s*(\d+(?:\.\d{1,2})?)(?:\s+today|\s+intro|\b)/i,
+  );
+  if (introMatch && (recurringPrice === 0 || Number(introMatch[1]) < recurringPrice)) {
     introPrice = Number(introMatch[1]);
   } else if (/\bfree\s+trial\b/i.test(clean)) {
     introPrice = 0;
   }
 
-  // Prechecked add-on price (+$14.99/mo, +$38, $19 Priority SMS)
   let precheckedAddonPrice = 0;
   const addonMatch = clean.match(/\+\s*[$€£¥]\s*(\d+(?:\.\d{1,2})?)/);
   if (addonMatch) {
     precheckedAddonPrice = Number(addonMatch[1]);
   }
 
-  // Minimum seats if mentioned ("minimum 3 seats" / "3-seat")
   let seats = 1;
   const seatMatch = clean.match(/(?:min(?:imum)?\s+(\d+)\s+seats?|(\d+)[- ]seat\s+minimum)/i);
   if (seatMatch) {
@@ -129,12 +142,12 @@ export function extractOfferPricingFromCopy(publicCopy: string): OfferPricingCon
     currency: curr.code,
     currencySymbol: curr.sym,
     introPrice,
-    trialDays,
+    trialDuration: trialDuration || 14,
+    windowUnit,
     recurringPrice,
     billingPeriod,
     precheckedAddonPrice,
     seats,
-    windowUnit,
   };
 }
 
@@ -142,7 +155,7 @@ export function extractOfferPricingFromCopy(publicCopy: string): OfferPricingCon
  * Resolves the highest-priority active subscription/checkout container on a live DOM document.
  */
 export function resolveActiveDecisionContainer(doc: Document = document): HTMLElement | null {
-  // Priority 1: Open native <dialog>, [role="dialog"], [aria-modal="true"], or fixed high-z modal
+  // Priority 1a: Open native <dialog>, [role="dialog"], or [aria-modal="true"]
   const dialogs = Array.from(
     doc.querySelectorAll<HTMLElement>('dialog[open], [role="dialog"], [aria-modal="true"]'),
   ).filter((el) => el.id !== 'clearsight-top-layer' && isElementVisible(el));
@@ -151,12 +164,31 @@ export function resolveActiveDecisionContainer(doc: Document = document): HTMLEl
     return dialogs[dialogs.length - 1];
   }
 
-  // Priority 2: Compact checkout/subscription card with 2..12 interactive controls & offer copy
-  const candidates = Array.from(doc.querySelectorAll<HTMLElement>('section, form, article, main, div'))
+  // Priority 1b: Centered high-z-index modal container (SPEC-CLEARSIGHT-V2 §2.1)
+  const allBlocks = Array.from(doc.querySelectorAll<HTMLElement>('div, section, form, article'));
+  const highZModals = allBlocks
     .filter((el) => {
       if (el.id === 'clearsight-top-layer' || hasExcludedAncestor(el)) return false;
       if (!isElementVisible(el)) return false;
-      const text = (el.innerText || '').slice(0, 1200);
+      const cs = getComputedStyleSafe(el);
+      const pos = cs.position;
+      const z = Number(cs.zIndex);
+      if ((pos !== 'fixed' && pos !== 'absolute') || !Number.isFinite(z) || z < 20) return false;
+      const ctrls = el.querySelectorAll('button, a[href], input[type="checkbox"], [role="button"]');
+      return ctrls.length >= 2 && ctrls.length <= 12;
+    })
+    .sort((a, b) => Number(getComputedStyleSafe(b).zIndex) - Number(getComputedStyleSafe(a).zIndex));
+
+  if (highZModals.length > 0) {
+    return highZModals[0];
+  }
+
+  // Priority 2: Compact checkout/subscription card with 2..12 interactive controls & offer copy
+  const candidates = allBlocks
+    .filter((el) => {
+      if (el.id === 'clearsight-top-layer' || hasExcludedAncestor(el)) return false;
+      if (!isElementVisible(el)) return false;
+      const text = (el.innerText || el.textContent || '').slice(0, 1200);
       if (!OFFER_SIGNAL_RE.test(text)) return false;
       const ctrls = el.querySelectorAll('button, a[href], input[type="checkbox"], [role="button"]');
       return ctrls.length >= 2 && ctrls.length <= 12;
@@ -164,7 +196,7 @@ export function resolveActiveDecisionContainer(doc: Document = document): HTMLEl
     .sort((a, b) => {
       const areaA = a.getBoundingClientRect().width * a.getBoundingClientRect().height;
       const areaB = b.getBoundingClientRect().width * b.getBoundingClientRect().height;
-      return areaA - areaB; // Tightest enclosing decision card first
+      return areaA - areaB;
     });
 
   return candidates[0] ?? doc.body;
@@ -181,7 +213,6 @@ export function scanDecisionCluster(container: HTMLElement): ControlClusterSnaps
   const pEl = container.querySelector<HTMLElement>('p');
   const containerLeadCopy = pEl ? getCleanVisibleLabel(pEl) : '';
 
-  // Count private input fields WITHOUT ever reading their values!
   const privateInputs = container.querySelectorAll(
     'input:not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]), textarea, select, [contenteditable="true"]',
   );
@@ -196,7 +227,7 @@ export function scanDecisionCluster(container: HTMLElement): ControlClusterSnaps
   for (const el of rawInteractive) {
     const r = el.getBoundingClientRect();
     measuredRects.set(el, r);
-    if (el.tagName !== 'INPUT') {
+    if (el.tagName.toUpperCase() !== 'INPUT') {
       const area = r.width * r.height;
       if (area > maxButtonArea) maxButtonArea = area;
     }
@@ -210,21 +241,26 @@ export function scanDecisionCluster(container: HTMLElement): ControlClusterSnaps
     const controlId = `cs_ctrl_${idx}`;
     el.setAttribute('data-cs-id', controlId);
 
-    if (el instanceof HTMLInputElement && el.type === 'checkbox') {
+    const isCheck =
+      el.tagName.toUpperCase() === 'INPUT' &&
+      (el.getAttribute('type') || '').toLowerCase() === 'checkbox';
+
+    if (isCheck) {
       const labelEl = el.closest('label') ?? el.parentElement;
       const labelText = labelEl ? getCleanVisibleLabel(labelEl) : 'Optional add-on';
       const rect = measuredRects.get(el)!;
+      const checkedProp = Boolean((el as HTMLInputElement).checked);
       controls.push({
         controlId,
         role: 'checkbox',
         visibleText: labelText,
         widthPx: Math.round(rect.width),
         heightPx: Math.round(rect.height),
-        areaRatioVsLargest: 0.1,
+        areaRatioVsLargest: 0.05,
         effectiveAlpha: 1,
         wcagContrastMin: 10,
         hasGradientBg: false,
-        defaultChecked: el.checked,
+        defaultChecked: checkedProp,
         visuallySuppressed: false,
       });
       return;
@@ -233,8 +269,9 @@ export function scanDecisionCluster(container: HTMLElement): ControlClusterSnaps
     const visibleText = getCleanVisibleLabel(el);
     if (!visibleText) return;
 
-    if (el instanceof HTMLAnchorElement && el.href && TERMS_LINK_RE.test(visibleText)) {
-      discoveredTermsUrl = el.href;
+    const hrefAttr = el.getAttribute('href');
+    if (el.tagName.toUpperCase() === 'A' && hrefAttr && TERMS_LINK_RE.test(visibleText)) {
+      discoveredTermsUrl = (el as HTMLAnchorElement).href || hrefAttr;
       discoveredTermsLabel = visibleText;
     }
 
@@ -250,7 +287,7 @@ export function scanDecisionCluster(container: HTMLElement): ControlClusterSnaps
 
     controls.push({
       controlId,
-      role: el.tagName === 'A' ? 'link' : 'button',
+      role: el.tagName.toUpperCase() === 'A' ? 'link' : 'button',
       visibleText,
       widthPx: Math.round(rect.width),
       heightPx: Math.round(rect.height),
@@ -262,9 +299,12 @@ export function scanDecisionCluster(container: HTMLElement): ControlClusterSnaps
     });
   });
 
-  // Check if container has an inline fine-print drawer/details block
-  const inlineTermsNode = container.querySelector<HTMLElement>('[data-terms-body], details, .fine-print-drawer');
-  const inlineTermsText = inlineTermsNode ? (inlineTermsNode.innerText || '').trim().slice(0, 28000) : null;
+  const inlineTermsNode = container.querySelector<HTMLElement>(
+    '[data-terms-body], details, .fine-print-drawer',
+  );
+  const inlineTermsText = inlineTermsNode
+    ? (inlineTermsNode.innerText || inlineTermsNode.textContent || '').trim().slice(0, 28000)
+    : null;
 
   const combinedPublicCopy = [
     containerHeading,
@@ -272,14 +312,20 @@ export function scanDecisionCluster(container: HTMLElement): ControlClusterSnaps
     ...controls.map((c) => c.visibleText),
   ].join(' | ');
 
+  const extractedOffer = extractOfferPricingFromCopy(combinedPublicCopy);
+  const hasOfferSignals =
+    OFFER_SIGNAL_RE.test(combinedPublicCopy) &&
+    (extractedOffer.recurringPrice > 0 || Boolean(inlineTermsText) || Boolean(discoveredTermsUrl));
+
   return {
     containerHeading,
     containerLeadCopy,
     protectedPrivateFieldCount,
+    hasOfferSignals,
     controls,
     discoveredTermsUrl,
     discoveredTermsLabel,
     inlineTermsText,
-    extractedOffer: extractOfferPricingFromCopy(combinedPublicCopy),
+    extractedOffer,
   };
 }

@@ -1,0 +1,84 @@
+/**
+ * Standalone Web Firebase Runtime (`https://clearsight-hybrid-ai.web.app`).
+ * Configures App Check (`ReCaptchaEnterpriseProvider`), Remote Config model routing,
+ * and Web Anonymous Auth. Never imported into the Chrome MV3 Extension bundle!
+ */
+import { initializeApp, getApps, type FirebaseApp } from 'firebase/app';
+import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
+import { getAuth, signInAnonymously } from 'firebase/auth';
+import { getRemoteConfig, fetchAndActivate, getValue } from 'firebase/remote-config';
+import { ClearSightHybridClient } from './hybridAiClient.ts';
+
+let primaryModel = 'gemini-3.5-flash-lite';
+let fallbackModel = 'gemini-3.8-flash';
+
+function initWebFirebaseApp(): FirebaseApp | null {
+  const apiKey = import.meta.env.VITE_FIREBASE_API_KEY as string | undefined;
+  const projectId = import.meta.env.VITE_FIREBASE_PROJECT_ID as string | undefined;
+  const appId = import.meta.env.VITE_FIREBASE_APP_ID as string | undefined;
+  if (!apiKey || !projectId || !appId) return null;
+
+  const app =
+    getApps().length > 0
+      ? getApps()[0]
+      : initializeApp({
+          apiKey,
+          authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN as string | undefined,
+          projectId,
+          storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET as string | undefined,
+          messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID as string | undefined,
+          appId,
+        });
+
+  const siteKey = import.meta.env.VITE_RECAPTCHA_ENTERPRISE_SITE_KEY as string | undefined;
+  if (
+    siteKey &&
+    typeof window !== 'undefined' &&
+    (window.location.protocol === 'https:' || window.location.protocol === 'http:')
+  ) {
+    try {
+      initializeAppCheck(app, {
+        provider: new ReCaptchaEnterpriseProvider(siteKey),
+        isTokenAutoRefreshEnabled: true,
+      });
+    } catch {
+      // Already initialized
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    void (async () => {
+      try {
+        const rc = getRemoteConfig(app);
+        rc.settings.minimumFetchIntervalMillis = 300_000;
+        rc.defaultConfig = {
+          clearsight_primary_model: 'gemini-3.5-flash-lite',
+          clearsight_fallback_model: 'gemini-3.8-flash',
+        };
+        await fetchAndActivate(rc);
+        const p = getValue(rc, 'clearsight_primary_model').asString();
+        const f = getValue(rc, 'clearsight_fallback_model').asString();
+        if (p) primaryModel = p;
+        if (f) fallbackModel = f;
+      } catch {
+        // Keep verified defaults when offline
+      }
+    })();
+  }
+
+  return app;
+}
+
+const webApp = initWebFirebaseApp();
+
+export const webHybridClient = new ClearSightHybridClient({
+  app: webApp,
+  authUidProvider: async () => {
+    if (!webApp) return null;
+    const auth = getAuth(webApp);
+    if (auth.currentUser) return auth.currentUser.uid;
+    const cred = await signInAnonymously(auth);
+    return cred.user.uid;
+  },
+  modelResolver: () => ({ primary: primaryModel, fallback: fallbackModel }),
+});

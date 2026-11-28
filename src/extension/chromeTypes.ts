@@ -12,19 +12,25 @@ export type ExtensionMessage =
       actuary: CloudContractActuaryReport | null;
     }
   | { type: 'CLEARSIGHT_TAKE_SAFE_EXIT' }
-  | { type: 'CLEARSIGHT_START_PICKER' };
+  | { type: 'CLEARSIGHT_FETCH_TERMS_URL'; url: string };
 
 export interface TabScanResponse {
   ok: boolean;
   pageUrl: string;
   cluster: ControlClusterSnapshot;
-  fetchedTermsText: string;
+}
+
+export interface TermsFetchResponse {
+  ok: boolean;
+  plainText: string;
+  htmlBase64NoPrefix: string | null;
 }
 
 export interface MinimalChromePort {
   name: string;
   onDisconnect: { addListener: (cb: () => void) => void };
   postMessage: (msg: unknown) => void;
+  disconnect?: () => void;
 }
 
 export interface MinimalChromeGlobal {
@@ -42,7 +48,7 @@ export interface MinimalChromeGlobal {
         ) => boolean | void,
       ) => void;
     };
-    connect?: (opts: { name: string }) => MinimalChromePort;
+    sendMessage?: <T = unknown>(msg: ExtensionMessage) => Promise<T>;
   };
   sidePanel?: {
     setPanelBehavior: (opts: { openPanelOnActionClick: boolean }) => Promise<void>;

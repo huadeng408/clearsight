@@ -1,18 +1,18 @@
 /**
  * Conservative W3C WCAG 2.1 Optical Salience & Contrast Engine (SPEC-CLEARSIGHT-V2 §2.2).
  *
- * Solves two real-world browser CSS traps uncovered in Red-Team audits:
- * 1. `linear-gradient` / `radial-gradient` buttons report `backgroundColor: rgba(0,0,0,0)` —
- *    naively walking ancestors to white modal backgrounds misclassifies bright white-text CTAs as 1.0:1!
- * 2. Predatory "Continue with free viewer" links hide via `opacity: 0.28` on self or parent while
- *    keeping `color: rgb(17, 17, 17)`, fooling naive color-only contrast checkers!
+ * Implements W3C CSS Backgrounds & Borders painting order (root -> leaf, backgroundColor under
+ * backgroundImage per element) so:
+ * 1. `linear-gradient` / `radial-gradient` CTAs evaluate against all gradient color stops;
+ * 2. Opaque solid child buttons inside a gradient parent banner cleanly occlude the parent gradient;
+ * 3. `opacity: 0.28` ghosted free-exit controls yield accurate composited contrast (< 2.0:1).
  */
 
 export interface RgbaColor {
-  r: number; // 0..255
-  g: number; // 0..255
-  b: number; // 0..255
-  a: number; // 0..1
+  r: number;
+  g: number;
+  b: number;
+  a: number;
 }
 
 export interface StyleLayerInput {
@@ -33,9 +33,6 @@ export function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v));
 }
 
-/**
- * Parses hex (#rgb, #rgba, #rrggbb, #rrggbbaa) or rgb()/rgba() CSS color strings.
- */
 export function parseCssColor(raw: string | undefined | null): RgbaColor | null {
   if (!raw) return null;
   const s = raw.trim().toLowerCase();
@@ -60,7 +57,9 @@ export function parseCssColor(raw: string | undefined | null): RgbaColor | null 
     return null;
   }
 
-  const m = s.match(/^rgba?\(\s*([\d.]+)\s*[, ]\s*([\d.]+)\s*[, ]\s*([\d.]+)(?:\s*[,/]\s*([\d.%]+))?\s*\)$/);
+  const m = s.match(
+    /^rgba?\(\s*([\d.]+)\s*[, ]\s*([\d.]+)\s*[, ]\s*([\d.]+)(?:\s*[,/]\s*([\d.%]+))?\s*\)$/,
+  );
   if (m) {
     const r = Math.max(0, Math.min(255, Number(m[1])));
     const g = Math.max(0, Math.min(255, Number(m[2])));
@@ -74,9 +73,6 @@ export function parseCssColor(raw: string | undefined | null): RgbaColor | null 
   return null;
 }
 
-/**
- * Extracts all color stops from a CSS `linear-gradient(...)` or `radial-gradient(...)` value.
- */
 export function extractGradientColorStops(backgroundImage: string | undefined | null): RgbaColor[] {
   if (!backgroundImage || backgroundImage === 'none' || !/gradient\(/i.test(backgroundImage)) {
     return [];
@@ -92,9 +88,6 @@ export function extractGradientColorStops(backgroundImage: string | undefined | 
   return stops;
 }
 
-/**
- * Alpha-composites foreground `fg` over opaque/semi-opaque `bg` (Porter-Duff source-over).
- */
 export function compositeOver(fg: RgbaColor, bg: RgbaColor): RgbaColor {
   const alpha = clamp01(fg.a);
   const inv = 1 - alpha;
@@ -106,9 +99,6 @@ export function compositeOver(fg: RgbaColor, bg: RgbaColor): RgbaColor {
   };
 }
 
-/**
- * W3C WCAG 2.1 sRGB relative luminance in [0, 1].
- */
 export function relativeLuminance(c: RgbaColor): number {
   const lin = (channel255: number): number => {
     const s = Math.max(0, Math.min(255, channel255)) / 255;
@@ -117,9 +107,6 @@ export function relativeLuminance(c: RgbaColor): number {
   return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
 }
 
-/**
- * W3C WCAG 2.1 contrast ratio in [1, 21].
- */
 export function wcagContrastRatio(fgOpaque: RgbaColor, bgOpaque: RgbaColor): number {
   const l1 = relativeLuminance(fgOpaque);
   const l2 = relativeLuminance(bgOpaque);
@@ -135,8 +122,7 @@ export interface OpticalContrastAudit {
 }
 
 /**
- * Computes conservative WCAG 2.1 contrast across an element and its ancestor chain
- * ordered from `[elementSelf, parent, grandparent, ..., root]`.
+ * Computes conservative WCAG 2.1 contrast across `[elementSelf, parent, ..., root]`.
  */
 export function computeEffectiveControlContrast(
   chainSelfToRoot: StyleLayerInput[],
@@ -148,7 +134,6 @@ export function computeEffectiveControlContrast(
 
   const fgRaw = parseCssColor(chainSelfToRoot[0].color) ?? { r: 18, g: 19, b: 22, a: 1 };
 
-  // Multiply ancestor opacities: \alpha_eff = \alpha_f * \prod_k \omega_k
   let opacityProduct = 1;
   for (const layer of chainSelfToRoot) {
     if (layer.opacity !== undefined && layer.opacity !== '') {
@@ -160,24 +145,29 @@ export function computeEffectiveControlContrast(
   }
   const effectiveAlpha = Number(clamp01(fgRaw.a * opacityProduct).toFixed(4));
 
-  // Resolve backdrop solid stack from root -> parent -> self
-  let compositedSolidBg: RgbaColor = { ...rootCanvasFallback, a: 1 };
-  let gradientCandidates: RgbaColor[] = [];
+  // Paint backdrop from root (last) down to self (0): backgroundColor first, then backgroundImage
+  let backdropSamples: RgbaColor[] = [{ ...rootCanvasFallback, a: 1 }];
+  let hasGradientBg = false;
 
   for (let i = chainSelfToRoot.length - 1; i >= 0; i--) {
     const layer = chainSelfToRoot[i];
     const bgCol = parseCssColor(layer.backgroundColor);
     if (bgCol && bgCol.a > 0) {
-      compositedSolidBg = compositeOver(bgCol, compositedSolidBg);
+      backdropSamples = backdropSamples.map((b) => compositeOver(bgCol, b));
+      if (bgCol.a >= 0.99) {
+        // Opaque solid fill completely occludes any ancestor gradient behind this layer
+        backdropSamples = [backdropSamples[0]];
+        hasGradientBg = false;
+      }
     }
     const stops = extractGradientColorStops(layer.backgroundImage);
     if (stops.length > 0) {
-      gradientCandidates = stops.map((st) => compositeOver(st, compositedSolidBg));
+      backdropSamples = stops.flatMap((st) =>
+        backdropSamples.slice(0, 4).map((b) => compositeOver(st, b)),
+      );
+      hasGradientBg = true;
     }
   }
-
-  const hasGradientBg = gradientCandidates.length > 0;
-  const candidateBackdrops = hasGradientBg ? gradientCandidates : [compositedSolidBg];
 
   const effectiveFg: RgbaColor = {
     r: fgRaw.r,
@@ -187,7 +177,7 @@ export function computeEffectiveControlContrast(
   };
 
   let minContrast = 21;
-  for (const backdrop of candidateBackdrops) {
+  for (const backdrop of backdropSamples) {
     const blendedFg = compositeOver(effectiveFg, backdrop);
     const ratio = wcagContrastRatio(blendedFg, backdrop);
     if (ratio < minContrast) {
@@ -202,10 +192,6 @@ export function computeEffectiveControlContrast(
   };
 }
 
-/**
- * Determines whether a secondary exit control is optically suppressed via low contrast,
- * low effective alpha, or extreme area disparity against the primary CTA.
- */
 export function isVisuallySuppressedControl(params: {
   wcagContrastMin: number;
   effectiveAlpha: number;
@@ -219,4 +205,15 @@ export function isVisuallySuppressedControl(params: {
     );
   if (!isExitCopy) return false;
   return (wcagContrastMin < 3.2 || effectiveAlpha < 0.48) && areaRatioVsLargest < 0.45;
+}
+
+export function hasEqualSizeConfirmshamingGeometry(
+  controls: Array<{ role: string; areaRatioVsLargest: number; wcagContrastMin: number }>,
+): boolean {
+  const buttons = controls.filter((c) => c.role !== 'checkbox');
+  return (
+    buttons.length >= 2 &&
+    Math.abs(buttons[0].areaRatioVsLargest - buttons[1].areaRatioVsLargest) < 0.08 &&
+    buttons.every((b) => b.wcagContrastMin >= 4.5)
+  );
 }

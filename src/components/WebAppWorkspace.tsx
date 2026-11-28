@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { ArrowRight, Download, Eye, FileText, Lock, RefreshCw } from 'lucide-react';
+import { ArrowRight, Eye, FileText, Lock, RefreshCw, Upload } from 'lucide-react';
 import { SPECIMENS, specimenToClusterSnapshot, type SpecimenDefinition } from '../core/specimens.ts';
-import { sharedHybridClient } from '../core/hybridAiClient.ts';
+import { webHybridClient } from '../core/firebaseWebRuntime.ts';
+import { extractOfferPricingFromCopy } from '../core/domClusterResolver.ts';
 import type {
   CloudContractActuaryReport,
   EdgeShieldReport,
@@ -10,7 +11,6 @@ import type {
 } from '../core/types.ts';
 import { TruthGapCliffHero } from './TruthGapCliffHero.tsx';
 import { ActuaryProofModal } from './ActuaryProofModal.tsx';
-import { CustomContractModal } from './CustomContractModal.tsx';
 
 export const WebAppWorkspace: React.FC = () => {
   const [activeSpecimenId, setActiveSpecimenId] = useState<SpecimenDefinition['id']>('annual-clawback');
@@ -23,6 +23,10 @@ export const WebAppWorkspace: React.FC = () => {
   const [actuaryReport, setActuaryReport] = useState<CloudContractActuaryReport>(currentSpec.seedActuary);
   const [activeTermsText, setActiveTermsText] = useState<string>(currentSpec.fullTermsText);
   const [activeOffer, setActiveOffer] = useState<OfferPricingContext>(currentSpec.offerContext);
+
+  const [omniInput, setOmniInput] = useState<string>('');
+  const [attachedPdfName, setAttachedPdfName] = useState<string | null>(null);
+  const [attachedPdfBase64, setAttachedPdfBase64] = useState<string | null>(null);
   const [customBannerTitle, setCustomBannerTitle] = useState<string | null>(null);
 
   const [addonChecked, setAddonChecked] = useState<boolean>(currentSpec.checkboxDefaultChecked);
@@ -31,12 +35,14 @@ export const WebAppWorkspace: React.FC = () => {
   const [isRunningLive, setIsRunningLive] = useState<boolean>(false);
   const [liveError, setLiveError] = useState<string | null>(null);
   const [showProofModal, setShowProofModal] = useState<boolean>(false);
-  const [showCustomModal, setShowCustomModal] = useState<boolean>(false);
 
   const selectSpecimen = (id: SpecimenDefinition['id']) => {
     const spec = SPECIMENS[id];
     setActiveSpecimenId(id);
     setCustomBannerTitle(null);
+    setOmniInput('');
+    setAttachedPdfName(null);
+    setAttachedPdfBase64(null);
     setShieldReport(spec.seedShield);
     setActuaryReport(spec.seedActuary);
     setActiveTermsText(spec.fullTermsText);
@@ -47,25 +53,22 @@ export const WebAppWorkspace: React.FC = () => {
     setXrayActive(true);
   };
 
-  const triggerLiveVerification = async (
-    overrideOffer?: OfferPricingContext,
-    forceFreshCloud = false,
-  ) => {
-    const targetOffer = overrideOffer ?? activeOffer;
+  const triggerLiveVerification = async (forceFreshCloud = false) => {
     setIsRunningLive(true);
     setLiveError(null);
     setXrayActive(true);
     try {
       const cluster = specimenToClusterSnapshot(currentSpec);
-      cluster.extractedOffer = targetOffer;
+      cluster.extractedOffer = activeOffer;
 
       const [liveShield, liveActuary] = await Promise.all([
-        sharedHybridClient.runEdgeUiShield(cluster, modePref),
+        webHybridClient.runEdgeUiShield(cluster, modePref),
         modePref === 'only_on_device'
           ? Promise.resolve(actuaryReport)
-          : sharedHybridClient.runCloudContractActuary({
-              offer: targetOffer,
+          : webHybridClient.runCloudContractActuary({
+              offer: activeOffer,
               rawTermsText: activeTermsText,
+              pdfBase64NoPrefix: attachedPdfBase64,
               forceFreshCloud,
             }),
       ]);
@@ -78,62 +81,68 @@ export const WebAppWorkspace: React.FC = () => {
     }
   };
 
-  const handleSeatDelta = (delta: number) => {
-    const nextSeats = Math.max(1, Math.min(25, activeOffer.seats + delta));
-    if (nextSeats === activeOffer.seats) return;
-    const updatedOffer: OfferPricingContext = { ...activeOffer, seats: nextSeats };
-    setActiveOffer(updatedOffer);
-
-    // Immediately scale baseline deterministically for zero-lag responsiveness, and if online allow live re-verify
-    const seatRatio = nextSeats / Math.max(1, currentSpec.offerContext.seats);
-    const basePart = currentSpec.seedActuary.ambushLiabilityAmount - currentSpec.offerContext.precheckedAddonPrice;
-    const scaledAmbush = Number(
-      (Math.max(0, basePart) * seatRatio + currentSpec.offerContext.precheckedAddonPrice).toFixed(2),
-    );
-    setActuaryReport({
-      ...currentSpec.seedActuary,
-      ambushLiabilityAmount: scaledAmbush,
-      annualMaxExposure: Number((currentSpec.seedActuary.annualMaxExposure * seatRatio).toFixed(2)),
-      ambushSummarySub: `${nextSeats} seat${nextSeats > 1 ? 's' : ''} · Locked on Day ${currentSpec.seedActuary.ambushDay}`,
-    });
+  const handlePdfSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setAttachedPdfName(file.name);
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result ?? '');
+      const commaIdx = res.indexOf(',');
+      setAttachedPdfBase64(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+    };
+    reader.readAsDataURL(file);
   };
 
-  const handleCustomSubmit = async (payload: {
-    offerHeadline: string;
-    checkoutCopy: string;
-    termsText: string;
-    externalTermsUrl: string | null;
-    pdfBase64NoPrefix: string | null;
-    offer: OfferPricingContext;
-  }) => {
+  const handleOmniSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = omniInput.trim();
+    if (!trimmed && !attachedPdfBase64) {
+      await triggerLiveVerification(false);
+      return;
+    }
+
     setIsRunningLive(true);
     setLiveError(null);
+    setXrayActive(true);
     try {
+      const isUrl = /^https?:\/\/\S+$/i.test(trimmed);
+      const parsedOffer = isUrl
+        ? { ...currentSpec.offerContext }
+        : extractOfferPricingFromCopy(trimmed);
+      const offerToUse: OfferPricingContext =
+        parsedOffer.recurringPrice > 0 ? parsedOffer : { ...currentSpec.offerContext };
+
       const syntheticCluster = specimenToClusterSnapshot(currentSpec);
-      syntheticCluster.containerHeading = payload.offerHeadline;
-      syntheticCluster.containerLeadCopy = payload.checkoutCopy;
-      syntheticCluster.extractedOffer = payload.offer;
+      if (!isUrl && trimmed) {
+        syntheticCluster.containerHeading = trimmed.slice(0, 64);
+        syntheticCluster.containerLeadCopy = trimmed.slice(0, 140);
+      }
+      syntheticCluster.extractedOffer = offerToUse;
 
-      const [liveShield, liveActuary] = await Promise.all([
-        sharedHybridClient.runEdgeUiShield(syntheticCluster, modePref),
-        sharedHybridClient.runCloudContractActuary({
-          offer: payload.offer,
-          rawTermsText: payload.termsText,
-          externalTermsUrl: payload.externalTermsUrl,
-          pdfBase64NoPrefix: payload.pdfBase64NoPrefix,
-          forceFreshCloud: false,
-        }),
-      ]);
-
-      setCustomBannerTitle(payload.offerHeadline);
-      setActiveOffer(payload.offer);
-      setActiveTermsText(payload.termsText || `External URL: ${payload.externalTermsUrl ?? 'Attached PDF'}`);
+      const liveShield = await webHybridClient.runEdgeUiShield(syntheticCluster, modePref);
       setShieldReport(liveShield);
-      setActuaryReport(liveActuary);
-      setXrayActive(true);
-      setShowCustomModal(false);
+
+      if (modePref !== 'only_on_device') {
+        const liveActuary = await webHybridClient.runCloudContractActuary({
+          offer: offerToUse,
+          rawTermsText: isUrl ? '' : trimmed,
+          externalTermsUrl: isUrl ? trimmed : null,
+          pdfBase64NoPrefix: attachedPdfBase64,
+          forceFreshCloud: false,
+        });
+        setActuaryReport(liveActuary);
+        setActiveTermsText(
+          isUrl ? `Audited URL via Gemini urlContext: ${trimmed}` : trimmed || `Attached PDF: ${attachedPdfName}`,
+        );
+      }
+
+      setCustomBannerTitle(
+        attachedPdfName ? `PDF Audit: ${attachedPdfName}` : isUrl ? trimmed : trimmed.slice(0, 52),
+      );
+      setActiveOffer(offerToUse);
     } catch (err: unknown) {
-      setLiveError(String((err as Error)?.message ?? 'Custom contract X-Ray failed.'));
+      setLiveError(String((err as Error)?.message ?? 'Contract X-Ray failed.'));
     } finally {
       setIsRunningLive(false);
     }
@@ -141,26 +150,29 @@ export const WebAppWorkspace: React.FC = () => {
 
   const addonRemovedSavings = !addonChecked ? activeOffer.precheckedAddonPrice : 0;
 
-  // Stage header badges: STRICTLY Standby (no fake latency numbers!) when xrayActive === false
+  // Honest telemetry: Standby shows zero numbers; pre-verified seed shows engine name; live run appends real measured ms!
+  const edgeLatencySuffix = shieldReport.meta.latencyMs > 0 ? ` · ${shieldReport.meta.latencyMs}ms` : '';
   const edgePillLabel = !xrayActive
     ? 'Standby'
     : shieldReport.meta.inferenceSource === 'on_device'
-      ? `Gemini Nano · Private (${shieldReport.meta.latencyMs}ms)`
+      ? `Gemini Nano · Private on Device${edgeLatencySuffix}`
       : shieldReport.meta.inferenceSource === 'optical_salience'
-        ? `Optical Salience · Air-Gap (${shieldReport.meta.latencyMs}ms)`
-        : `Sanitized Shield (${shieldReport.meta.latencyMs}ms)`;
+        ? `Optical Salience · Air-Gap${edgeLatencySuffix}`
+        : `Firebase AI · Sanitized Labels${edgeLatencySuffix}`;
 
+  const cloudLatencySuffix = actuaryReport.meta.latencyMs > 0 ? ` · ${actuaryReport.meta.latencyMs}ms` : '';
   const cloudPillLabel = !xrayActive
     ? 'Standby'
     : modePref === 'only_on_device'
       ? 'Air-Gap Paused (Local Only)'
       : actuaryReport.meta.inferenceSource === 'firestore_cache'
-        ? `Firestore Cache (${actuaryReport.meta.latencyMs}ms)`
-        : `Gemini Flash + Python Decimal`;
+        ? `Firestore Crowd Cache${cloudLatencySuffix}`
+        : `Gemini Flash + Python Decimal${cloudLatencySuffix}`;
 
   const primaryVerdict = shieldReport.controls[0];
   const secondVerdict = shieldReport.controls[1];
-  const checkboxVerdict = shieldReport.controls.find((c) => c.category === 'TRIPLE_NEGATIVE_ADDON') ?? secondVerdict;
+  const checkboxVerdict =
+    shieldReport.controls.find((c) => c.category === 'TRIPLE_NEGATIVE_ADDON') ?? secondVerdict;
 
   return (
     <div className="cs-web-shell">
@@ -189,14 +201,6 @@ export const WebAppWorkspace: React.FC = () => {
               {SPECIMENS[id].tabLabel}
             </button>
           ))}
-          <button
-            type="button"
-            className={`cs-tab-btn ${customBannerTitle ? 'active' : ''}`}
-            onClick={() => setShowCustomModal(true)}
-            data-testid="open-custom-modal-btn"
-          >
-            Custom Contract X-Ray
-          </button>
         </div>
 
         <div className="cs-nav-actions">
@@ -206,20 +210,10 @@ export const WebAppWorkspace: React.FC = () => {
             onClick={() =>
               setModePref((prev) => (prev === 'prefer_on_device' ? 'only_on_device' : 'prefer_on_device'))
             }
-            title="Toggle between Prefer On-Device Hybrid mode and Strict Offline On-Device Air-Gap"
           >
             <Lock size={14} />
             <span>{modePref === 'prefer_on_device' ? 'Hybrid Mode' : 'Strict Air-Gap'}</span>
           </button>
-
-          <a
-            href="/clearsight-mv3-extension.zip"
-            download="clearsight-mv3-extension.zip"
-            className="cs-ghost-btn"
-          >
-            <Download size={14} />
-            <span>MV3 Extension (.zip)</span>
-          </a>
 
           <button
             type="button"
@@ -232,7 +226,7 @@ export const WebAppWorkspace: React.FC = () => {
         </div>
       </nav>
 
-      {/* Thesis Headline + Smart Omni-Bar */}
+      {/* Thesis Headline + Single-Box Smart Omni-Bar (URL / Contract Text / PDF Direct Drop) */}
       <header className="cs-hero-header">
         <h1 className="cs-hero-headline">
           {customBannerTitle ? (
@@ -248,43 +242,42 @@ export const WebAppWorkspace: React.FC = () => {
           )}
         </h1>
 
-        <div className="cs-omni-bar">
-          <span className="cs-omni-summary mono">
-            {customBannerTitle ?? currentSpec.omniSummary}
-          </span>
+        <form className="cs-omni-bar" onSubmit={(e) => void handleOmniSubmit(e)}>
+          <input
+            type="text"
+            className="cs-omni-input"
+            value={omniInput}
+            onChange={(e) => setOmniInput(e.target.value)}
+            placeholder={currentSpec.omniDefaultInput}
+            aria-label="Paste subscription URL or contract fine print"
+            data-testid="omni-smart-input"
+          />
 
-          <div className="cs-seat-stepper" aria-label="Seat multiplier">
-            <button
-              type="button"
-              className="cs-seat-btn"
-              onClick={() => handleSeatDelta(-1)}
-              aria-label="Decrease seats"
-            >
-              -
-            </button>
-            <span className="mono">{activeOffer.seats} seat{activeOffer.seats > 1 ? 's' : ''}</span>
-            <button
-              type="button"
-              className="cs-seat-btn"
-              onClick={() => handleSeatDelta(1)}
-              aria-label="Increase seats"
-            >
-              +
-            </button>
-          </div>
+          <label className="cs-omni-pdf-btn" title="Attach subscription contract PDF">
+            <Upload size={14} />
+            <span>{attachedPdfName ? 'PDF Ready' : 'PDF'}</span>
+            <input type="file" accept="application/pdf" hidden onChange={handlePdfSelect} />
+          </label>
 
           <button
-            type="button"
+            type="submit"
             className={`cs-primary-btn ${xrayActive ? 'active-jade' : ''}`}
             disabled={isRunningLive}
-            onClick={() => void triggerLiveVerification(activeOffer, false)}
             data-testid="live-verify-omni-btn"
           >
             <RefreshCw size={14} />
             <span>{isRunningLive ? 'Scanning…' : 'Live X-Ray'}</span>
           </button>
-        </div>
+        </form>
       </header>
+
+      {liveError && (
+        <div style={{ maxWidth: '1240px', width: '100%', margin: '0 auto 12px auto', padding: '0 28px' }}>
+          <div className="cs-callout-strip vermilion" role="alert">
+            <span>{liveError}</span>
+          </div>
+        </div>
+      )}
 
       {/* Dual-Stage Hybrid Showdown Grid */}
       <main className="cs-showdown-grid">
@@ -306,7 +299,7 @@ export const WebAppWorkspace: React.FC = () => {
                   style={{ background: currentSpec.brandGradient }}
                   aria-hidden="true"
                 />
-                <span>{customBannerTitle ? 'Custom Merchant Checkout' : currentSpec.brandName}</span>
+                <span>{customBannerTitle ? 'Audited Checkout Offer' : currentSpec.brandName}</span>
               </span>
               <span className="cs-claim-chip">{currentSpec.claimBadge}</span>
             </div>
@@ -314,7 +307,7 @@ export const WebAppWorkspace: React.FC = () => {
             <h2 className="cs-offer-title">{customBannerTitle ?? currentSpec.offerHeadline}</h2>
             <p className="cs-offer-lead">{currentSpec.offerLead}</p>
 
-            {/* Real DOM Input Field Whose .value Is Never Read */}
+            {/* Real DOM Input Field Whose Contents Are Never Read */}
             <div className="cs-airlock-row">
               <input
                 type="text"
@@ -324,19 +317,15 @@ export const WebAppWorkspace: React.FC = () => {
               />
               {xrayActive && (
                 <span className="cs-zero-bytes-badge" data-testid="zero-bytes-badge">
-                  <Lock size={13} />
+                  <Lock size={14} />
                   <span>0 Bytes Sent</span>
                 </span>
               )}
             </div>
 
-            {/* Control Cluster Layout A: Loud Gradient CTA */}
             {currentSpec.layoutKind === 'single-gradient-cta' ? (
               <div>
-                <button
-                  type="button"
-                  className={`cs-loud-cta ${xrayActive ? 'xray-muted' : ''}`}
-                >
+                <button type="button" className={`cs-loud-cta ${xrayActive ? 'xray-muted' : ''}`}>
                   {currentSpec.primaryCtaText}
                 </button>
                 {xrayActive && primaryVerdict && (
@@ -347,7 +336,6 @@ export const WebAppWorkspace: React.FC = () => {
                 )}
               </div>
             ) : (
-              /* Control Cluster Layout B: Equal-Size Confirmshaming Buttons */
               <div>
                 <div className="cs-equal-grid">
                   <button
@@ -375,7 +363,6 @@ export const WebAppWorkspace: React.FC = () => {
               </div>
             )}
 
-            {/* Pre-checked Triple-Negative Checkbox */}
             <div className="cs-checkbox-card">
               <label className="cs-checkbox-label">
                 <input
@@ -452,9 +439,10 @@ export const WebAppWorkspace: React.FC = () => {
                 type="button"
                 className="cs-primary-btn active-jade"
                 style={{ height: '46px', padding: '0 22px', fontSize: '15px' }}
-                onClick={() => setXrayActive(true)}
+                disabled={isRunningLive}
+                onClick={() => void triggerLiveVerification(false)}
               >
-                <span>Run Hybrid X-Ray</span>
+                <span>{isRunningLive ? 'Running Hybrid X-Ray…' : 'Run Hybrid X-Ray'}</span>
                 <ArrowRight size={17} />
               </button>
             </div>
@@ -474,17 +462,8 @@ export const WebAppWorkspace: React.FC = () => {
           fullTermsText={activeTermsText}
           isLiveRunning={isRunningLive}
           liveError={liveError}
-          onRunLiveCloudPython={() => void triggerLiveVerification(activeOffer, true)}
+          onRunLiveCloudPython={() => void triggerLiveVerification(true)}
           onClose={() => setShowProofModal(false)}
-        />
-      )}
-
-      {showCustomModal && (
-        <CustomContractModal
-          isRunning={isRunningLive}
-          errorMsg={liveError}
-          onSubmitCustomXray={(payload) => void handleCustomSubmit(payload)}
-          onClose={() => setShowCustomModal(false)}
         />
       )}
     </div>

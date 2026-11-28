@@ -11,9 +11,15 @@ export type DarkPatternCategory =
 
 export type BillingPeriod = 'week' | 'month' | 'quarter' | 'year';
 
+export type WindowUnit = 'days' | 'hours';
+
 export type HybridModePreference = 'prefer_on_device' | 'only_on_device';
 
-export type VerifiedInferenceSource = 'on_device' | 'in_cloud' | 'firestore_cache' | 'optical_salience';
+export type VerifiedInferenceSource =
+  | 'on_device'
+  | 'in_cloud'
+  | 'firestore_cache'
+  | 'optical_salience';
 
 /**
  * Zero-PII public offer pricing parameters extracted strictly from visible public copy.
@@ -23,12 +29,12 @@ export interface OfferPricingContext {
   currency: string;
   currencySymbol: string;
   introPrice: number;
-  trialDays: number;
+  trialDuration: number;
+  windowUnit: WindowUnit;
   recurringPrice: number;
   billingPeriod: BillingPeriod;
   precheckedAddonPrice: number;
   seats: number;
-  windowUnit?: 'days' | 'hours';
 }
 
 /**
@@ -55,11 +61,22 @@ export interface ControlClusterSnapshot {
   containerHeading: string;
   containerLeadCopy: string;
   protectedPrivateFieldCount: number;
+  hasOfferSignals: boolean;
   controls: ControlSalienceSnapshot[];
   discoveredTermsUrl: string | null;
   discoveredTermsLabel: string | null;
   inlineTermsText: string | null;
   extractedOffer: OfferPricingContext;
+}
+
+export interface EdgeExtractedOfferSummary {
+  currencySymbol: string;
+  advertisedClaimPrice: number;
+  advertisedWindowLabel: string;
+  recurringPrice: number;
+  billingPeriod: BillingPeriod;
+  precheckedAddonPrice: number;
+  seats: number;
 }
 
 /**
@@ -77,11 +94,13 @@ export interface EdgeControlVerdictItem {
 
 export interface EdgeShieldReport {
   controls: EdgeControlVerdictItem[];
+  extractedOffer: EdgeExtractedOfferSummary;
   equalSizeCssBlindDetected: boolean;
   meta: {
     inferenceSource: VerifiedInferenceSource;
     latencyMs: number;
-    zeroBytesSent: boolean;
+    zeroNetworkBytes: boolean;
+    zeroPrivateInputsRead: boolean;
   };
 }
 
@@ -96,6 +115,7 @@ export interface PostWindowStep {
 export interface CloudContractActuaryReport {
   cacheKey: string;
   currencySymbol: string;
+  windowUnit: WindowUnit;
   advertisedPriceLabel: string;
   advertisedPromiseSub: string;
   lockTriggerRuleTag: string;

@@ -21,33 +21,37 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
   addonRemovedSavings = 0,
   onOpenProofModal,
 }) => {
-  const adjustedAmbush = Math.max(0, Number((report.ambushLiabilityAmount - addonRemovedSavings).toFixed(2)));
+  const adjustedAmbush = Math.max(
+    0,
+    Number((report.ambushLiabilityAmount - addonRemovedSavings).toFixed(2)),
+  );
   const adjustedAnnual = Math.max(
     adjustedAmbush,
     Number((report.annualMaxExposure - addonRemovedSavings * 12).toFixed(2)),
   );
 
-  // Compute proportional cutoff X inside the magnified [48..390] Trial Window (width = 342px)
-  const windowDays = Math.max(2, report.windowEndDay || 14);
-  const clampedCutoff = Math.max(1, Math.min(windowDays - 1, report.safeCutoffDay));
-  const ratio = clampedCutoff / windowDays;
-  const cutoffX = Math.round(48 + Math.max(0.28, Math.min(0.64, ratio)) * 342);
-  const safeWidth = cutoffX - 48;
-  const trapWidth = 390 - cutoffX;
-  const safeCenterX = Math.round(48 + safeWidth / 2);
+  // viewBox width = 520px <= 558px desktop card inner width, guaranteeing >= 1.0x scale (rendered SVG text >= 14.5px!)
+  const windowUnits = Math.max(2, report.windowEndDay || 14);
+  const clampedCutoff = Math.max(1, Math.min(windowUnits - 1, report.safeCutoffDay));
+  const rawRatio = clampedCutoff / windowUnits;
+  // Bound cutoffX in [148..176] inside [40..348] so BOTH Safe Window (>=108px) and Trap Zone (>=172px) fit labels cleanly
+  const cutoffX = Math.round(40 + Math.max(0.35, Math.min(0.44, rawRatio)) * 308);
+  const safeWidth = cutoffX - 40;
+  const trapWidth = 348 - cutoffX;
+  const safeCenterX = Math.round(40 + safeWidth / 2);
   const trapCenterX = Math.round(cutoffX + trapWidth / 2);
 
-  const isHourWindow = /24h|hour/i.test(report.safeCutoffLabel) || /24-Hour/i.test(report.windowBannerLabel);
+  const isHourWindow = report.windowUnit === 'hours';
   const ambushHeadline = isHourWindow
-    ? `${report.lockTriggerRuleTag}: Owe ${formatMoney(report.currencySymbol, adjustedAmbush)}`
-    : `Day ${report.ambushDay} Ambush: Owe ${formatMoney(report.currencySymbol, adjustedAmbush)}`;
+    ? `Owe ${formatMoney(report.currencySymbol, adjustedAmbush)}`
+    : `Day ${report.ambushDay}: ${formatMoney(report.currencySymbol, adjustedAmbush)}`;
   const ambushSubline = isHourWindow
-    ? 'Penalty + non-refundable add-on lock'
-    : `Inside window, missed ${Math.max(1, windowDays - report.safeCutoffDay)}-day notice`;
+    ? 'Penalty + non-refundable add-on'
+    : `Missed ${Math.max(1, windowUnits - report.safeCutoffDay)}-day notice`;
 
-  const step1Y = 64;
-  const step2Y = adjustedAnnual > adjustedAmbush * 1.05 ? 50 : 64;
-  const step3Y = adjustedAnnual > adjustedAmbush * 1.15 ? 36 : step2Y;
+  const step1Y = 66;
+  const step2Y = adjustedAnnual > adjustedAmbush * 1.05 ? 52 : 66;
+  const step3Y = adjustedAnnual > adjustedAmbush * 1.15 ? 38 : step2Y;
 
   return (
     <div className="cs-actuary-stack" data-testid="truth-gap-hero">
@@ -73,27 +77,26 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
         </div>
       </div>
 
-      {/* 2. Focus + Break-Axis 90-Degree Trial Ambush Cliff SVG (Every <text> >= 13.5px) */}
+      {/* 2. Focus + Break-Axis 90-Degree Trial Ambush Cliff SVG (viewBox 520, all <text> >= 14.5px) */}
       <div className="cs-cliff-chart-card">
         <svg
-          viewBox="0 0 600 188"
+          viewBox="0 0 520 192"
           width="100%"
-          height="188"
+          height="192"
           role="img"
           aria-label={`Billing liability cliff jumping from ${report.advertisedPriceLabel} to ${formatMoney(report.currencySymbol, adjustedAmbush)}`}
         >
-          {/* Top Advertised Window Bracket */}
           <path
-            d="M 48 26 L 48 18 L 390 18 L 390 26"
+            d="M 40 28 L 40 20 L 348 20 L 348 28"
             fill="none"
             stroke="#7C828D"
             strokeWidth="1.6"
           />
           <text
-            x="219"
-            y="14"
+            x="194"
+            y="15"
             textAnchor="middle"
-            fontSize="13.5"
+            fontSize="14.5"
             fontWeight="700"
             fill="#525760"
             fontFamily="Inter, sans-serif"
@@ -101,27 +104,26 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
             {report.windowBannerLabel}
           </text>
 
-          {/* Horizontal Baseline */}
-          <line x1="48" y1="152" x2="576" y2="152" stroke="#D5D7DD" strokeWidth="1.5" />
+          <line x1="40" y1="154" x2="504" y2="154" stroke="#D5D7DD" strokeWidth="1.5" />
 
-          {/* Safe Cancellation Window */}
-          <rect x="48" y="34" width={safeWidth} height="118" fill="#EAF6F2" rx="6" />
+          {/* Safe Window */}
+          <rect x="40" y="36" width={safeWidth} height="118" fill="#EAF6F2" rx="6" />
           <text
             x={safeCenterX}
             y="126"
             textAnchor="middle"
-            fontSize="13.5"
+            fontSize="14.5"
             fontWeight="700"
             fill="#0D7A5F"
             fontFamily="Inter, sans-serif"
           >
-            Safe Window
+            Safe Exit
           </text>
           <text
             x={safeCenterX}
-            y="144"
+            y="145"
             textAnchor="middle"
-            fontSize="13.5"
+            fontSize="14.5"
             fontWeight="700"
             fill="#0D7A5F"
             fontFamily="JetBrains Mono, monospace"
@@ -129,13 +131,13 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
             {report.advertisedPriceLabel}
           </text>
 
-          {/* Trap Ambush Zone Inside Advertised Trial */}
-          <rect x={cutoffX} y={step1Y} width={trapWidth} height={152 - step1Y} fill="#FDF1F0" />
+          {/* Trap Ambush Zone Inside Advertised Window */}
+          <rect x={cutoffX} y={step1Y} width={trapWidth} height={154 - step1Y} fill="#FDF1F0" />
           <text
             x={trapCenterX}
-            y="96"
+            y="98"
             textAnchor="middle"
-            fontSize="14"
+            fontSize="15"
             fontWeight="700"
             fill="#C8322B"
             fontFamily="Inter, sans-serif"
@@ -144,9 +146,9 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
           </text>
           <text
             x={trapCenterX}
-            y="116"
+            y="119"
             textAnchor="middle"
-            fontSize="13.5"
+            fontSize="14.5"
             fontWeight="500"
             fill="#7C2D12"
             fontFamily="Inter, sans-serif"
@@ -154,19 +156,19 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
             {ambushSubline}
           </text>
 
-          {/* Post-Break Monthly Step Staircase Fill */}
+          {/* Post-Break Staircase Fill */}
           <path
-            d={`M 412 ${step1Y} L 465 ${step1Y} L 465 ${step2Y} L 520 ${step2Y} L 520 ${step3Y} L 576 ${step3Y} L 576 152 L 412 152 Z`}
+            d={`M 370 ${step1Y} L 414 ${step1Y} L 414 ${step2Y} L 458 ${step2Y} L 458 ${step3Y} L 504 ${step3Y} L 504 154 L 370 154 Z`}
             fill="#FDF1F0"
             opacity="0.55"
           />
 
-          {/* Safe Flat Trajectory */}
-          <line x1="48" y1="150" x2={cutoffX} y2="150" stroke="#0D7A5F" strokeWidth="4" />
+          {/* Safe Flat Line */}
+          <line x1="40" y1="152" x2={cutoffX} y2="152" stroke="#0D7A5F" strokeWidth="4" />
 
           {/* 90-Degree Vertical Ambush Cliff Wall */}
           <path
-            d={`M ${cutoffX} 150 L ${cutoffX} ${step1Y} L 390 ${step1Y}`}
+            d={`M ${cutoffX} 152 L ${cutoffX} ${step1Y} L 348 ${step1Y}`}
             fill="none"
             stroke="#C8322B"
             strokeWidth="4"
@@ -175,10 +177,10 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
 
           {/* Break-Axis // Symbol + Post-Window Staircase */}
           <text
-            x="401"
-            y="156"
+            x="359"
+            y="158"
             textAnchor="middle"
-            fontSize="14"
+            fontSize="14.5"
             fontWeight="700"
             fill="#7C828D"
             fontFamily="JetBrains Mono, monospace"
@@ -186,17 +188,17 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
             //
           </text>
           <path
-            d={`M 412 ${step1Y} L 465 ${step1Y} L 465 ${step2Y} L 520 ${step2Y} L 520 ${step3Y} L 576 ${step3Y}`}
+            d={`M 370 ${step1Y} L 414 ${step1Y} L 414 ${step2Y} L 458 ${step2Y} L 458 ${step3Y} L 504 ${step3Y}`}
             fill="none"
             stroke="#C8322B"
             strokeWidth="3.2"
             strokeLinejoin="round"
           />
           <text
-            x="574"
-            y={Math.max(26, step3Y - 8)}
+            x="502"
+            y={Math.max(28, step3Y - 8)}
             textAnchor="end"
-            fontSize="13.5"
+            fontSize="14.5"
             fontWeight="700"
             fill="#C8322B"
             fontFamily="JetBrains Mono, monospace"
@@ -204,15 +206,14 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
             {formatMoney(report.currencySymbol, Math.round(adjustedAnnual))}/yr
           </text>
 
-          {/* Cutoff & Cliff Anchor Dots */}
-          <circle cx={cutoffX} cy="150" r="6" fill="#0D7A5F" stroke="#FFFFFF" strokeWidth="2" />
+          <circle cx={cutoffX} cy="152" r="6" fill="#0D7A5F" stroke="#FFFFFF" strokeWidth="2" />
           <circle cx={cutoffX} cy={step1Y} r="6.5" fill="#C8322B" stroke="#FFFFFF" strokeWidth="2" />
 
-          {/* X-Axis Labels (All >= 13.5px) */}
+          {/* X-Axis Labels (All >= 14.5px) */}
           <text
-            x="48"
-            y="175"
-            fontSize="13.5"
+            x="40"
+            y="179"
+            fontSize="14.5"
             fontWeight="600"
             fill="#525760"
             fontFamily="Inter, sans-serif"
@@ -221,9 +222,9 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
           </text>
           <text
             x={cutoffX}
-            y="175"
+            y="179"
             textAnchor="middle"
-            fontSize="14"
+            fontSize="14.5"
             fontWeight="700"
             fill="#0D7A5F"
             fontFamily="Inter, sans-serif"
@@ -231,26 +232,26 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
             {report.safeCutoffLabel}
           </text>
           <text
-            x="390"
-            y="175"
+            x="348"
+            y="179"
             textAnchor="end"
-            fontSize="13.5"
+            fontSize="14.5"
             fontWeight="600"
             fill="#525760"
             fontFamily="Inter, sans-serif"
           >
-            {isHourWindow ? 'Hour 25+' : `Day ${windowDays}`}
+            {isHourWindow ? '24h+' : `Day ${windowUnits}`}
           </text>
           <text
-            x="576"
-            y="175"
+            x="504"
+            y="179"
             textAnchor="end"
-            fontSize="13.5"
+            fontSize="14.5"
             fontWeight="600"
             fill="#7C828D"
             fontFamily="Inter, sans-serif"
           >
-            Month 12
+            Mo 12
           </text>
         </svg>
       </div>

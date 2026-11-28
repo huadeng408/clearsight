@@ -1,35 +1,45 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../styles/design-system.css';
 import { SPECIMENS } from '../core/specimens.ts';
-import { sharedHybridClient } from '../core/hybridAiClient.ts';
-import type { CloudContractActuaryReport, EdgeShieldReport } from '../core/types.ts';
+import { extHybridClient } from './firebaseExtRuntime.ts';
+import type {
+  CloudContractActuaryReport,
+  EdgeShieldReport,
+  HybridModePreference,
+} from '../core/types.ts';
 import { ExtensionSidePanel } from '../components/ExtensionSidePanel.tsx';
-import type { MinimalChromeGlobal, TabScanResponse } from './chromeTypes.ts';
+import type {
+  MinimalChromeGlobal,
+  MinimalChromePort,
+  TabScanResponse,
+  TermsFetchResponse,
+} from './chromeTypes.ts';
 
 const chromeApi = (globalThis as unknown as { chrome?: MinimalChromeGlobal }).chrome;
 
 const SidePanelBootstrap: React.FC = () => {
   const defaultSpec = SPECIMENS['annual-clawback'];
   const [shield, setShield] = useState<EdgeShieldReport>(defaultSpec.seedShield);
-  const [actuary, setActuary] = useState<CloudContractActuaryReport>(defaultSpec.seedActuary);
+  const [actuary, setActuary] = useState<CloudContractActuaryReport | null>(defaultSpec.seedActuary);
+  const [modePref, setModePref] = useState<HybridModePreference>('prefer_on_device');
   const [activeTabId, setActiveTabId] = useState<number | null>(null);
-  const [lastTermsText, setLastTermsText] = useState<string>(defaultSpec.fullTermsText);
   const [statusText, setStatusText] = useState<string>('Hybrid Lens On');
-  const [isBusy, setIsBusy] = useState<boolean>(false);
   const [safeExitTriggered, setSafeExitTriggered] = useState<boolean>(false);
 
-  const scanActiveBrowserTab = async (forceCloud = false) => {
+  // Retain lifecycle Port in a ref so GC never disconnects while Side Panel stays open
+  const lifecyclePortRef = useRef<MinimalChromePort | null>(null);
+
+  const scanActiveBrowserTab = async (modeToUse: HybridModePreference) => {
     if (!chromeApi?.tabs?.query || !chromeApi?.tabs?.sendMessage) {
       return;
     }
-    setIsBusy(true);
-    setStatusText('Scanning Tab…');
+    setStatusText('Scanning…');
     try {
       const tabs = await chromeApi.tabs.query({ active: true, currentWindow: true });
       const tab = tabs[0];
       if (!tab?.id || !tab.url || /^(chrome|edge|about):/i.test(tab.url)) {
-        setStatusText('Specimen Preview');
+        setStatusText('Preview Mode');
         return;
       }
       setActiveTabId(tab.id);
@@ -40,7 +50,6 @@ const SidePanelBootstrap: React.FC = () => {
           type: 'CLEARSIGHT_SCAN_TAB',
         });
       } catch {
-        // Dynamic contentScript backfill for pre-existing open tabs (MV3 Zero-Blackhole Handshake)
         if (chromeApi.scripting?.executeScript) {
           await chromeApi.scripting.executeScript({
             target: { tabId: tab.id },
@@ -57,44 +66,67 @@ const SidePanelBootstrap: React.FC = () => {
         return;
       }
 
-      chromeApi.tabs.connect(tab.id, { name: 'clearsight-lifecycle' });
+      lifecyclePortRef.current?.disconnect?.();
+      lifecyclePortRef.current = chromeApi.tabs.connect(tab.id, { name: 'clearsight-lifecycle' });
 
-      const nextShield = await sharedHybridClient.runEdgeUiShield(scanResp.cluster, 'prefer_on_device');
+      const nextShield = await extHybridClient.runEdgeUiShield(scanResp.cluster, modeToUse);
       setShield(nextShield);
 
+      // Never pin specimen $405.92 numbers onto an unrelated webpage without offer/contract signals
       let nextActuary: CloudContractActuaryReport | null = null;
-      if (scanResp.fetchedTermsText || scanResp.cluster.discoveredTermsUrl) {
-        setLastTermsText(scanResp.fetchedTermsText);
-        try {
-          nextActuary = await sharedHybridClient.runCloudContractActuary({
-            offer: scanResp.cluster.extractedOffer,
-            rawTermsText: scanResp.fetchedTermsText,
-            externalTermsUrl: scanResp.cluster.discoveredTermsUrl,
-            forceFreshCloud: forceCloud,
+      if (modeToUse === 'prefer_on_device' && scanResp.cluster.hasOfferSignals) {
+        let termsPlain = scanResp.cluster.inlineTermsText ?? '';
+        let htmlBase64: string | null = null;
+        if (!termsPlain && scanResp.cluster.discoveredTermsUrl && chromeApi.runtime?.sendMessage) {
+          const fetched = await chromeApi.runtime.sendMessage<TermsFetchResponse>({
+            type: 'CLEARSIGHT_FETCH_TERMS_URL',
+            url: scanResp.cluster.discoveredTermsUrl,
           });
-          setActuary(nextActuary);
-        } catch {
-          // Keep last verified actuary curve if page has no contract clauses
+          if (fetched?.ok) {
+            termsPlain = fetched.plainText;
+            htmlBase64 = fetched.htmlBase64NoPrefix;
+          }
+        }
+        if (termsPlain || scanResp.cluster.discoveredTermsUrl) {
+          try {
+            nextActuary = await extHybridClient.runCloudContractActuary({
+              offer: scanResp.cluster.extractedOffer,
+              rawTermsText: termsPlain,
+              externalTermsUrl: scanResp.cluster.discoveredTermsUrl,
+              htmlBase64NoPrefix: htmlBase64,
+            });
+          } catch {
+            nextActuary = null;
+          }
         }
       }
 
+      setActuary(nextActuary);
       await chromeApi.tabs.sendMessage(tab.id, {
         type: 'CLEARSIGHT_APPLY_SURGICAL_MARKERS',
         shield: nextShield,
-        actuary: nextActuary ?? actuary,
+        actuary: nextActuary,
       });
       setStatusText('Hybrid Lens On');
     } catch {
-      setStatusText('Hybrid Lens On');
-    } finally {
-      setIsBusy(false);
+      setStatusText('Local Shield');
     }
   };
 
   useEffect(() => {
-    void scanActiveBrowserTab(false);
+    void scanActiveBrowserTab(modePref);
+    return () => {
+      lifecyclePortRef.current?.disconnect?.();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const handleToggleMode = () => {
+    const nextMode: HybridModePreference =
+      modePref === 'prefer_on_device' ? 'only_on_device' : 'prefer_on_device';
+    setModePref(nextMode);
+    void scanActiveBrowserTab(nextMode);
+  };
 
   const handleTakeSafeExit = () => {
     setSafeExitTriggered(true);
@@ -103,41 +135,15 @@ const SidePanelBootstrap: React.FC = () => {
     }
   };
 
-  const handlePickSection = () => {
-    if (activeTabId && chromeApi?.tabs?.sendMessage) {
-      void chromeApi.tabs.sendMessage(activeTabId, { type: 'CLEARSIGHT_START_PICKER' });
-      setStatusText('Click Page Section');
-    }
-  };
-
-  const handleReverifyCloud = async () => {
-    setIsBusy(true);
-    setStatusText('Running Python…');
-    try {
-      const fresh = await sharedHybridClient.runCloudContractActuary({
-        offer: defaultSpec.offerContext,
-        rawTermsText: lastTermsText,
-        forceFreshCloud: true,
-      });
-      setActuary(fresh);
-      setStatusText('Python Verified');
-    } catch {
-      setStatusText('Hybrid Lens On');
-    } finally {
-      setIsBusy(false);
-    }
-  };
-
   return (
     <ExtensionSidePanel
       shield={shield}
       actuary={actuary}
+      modePref={modePref}
       statusText={statusText}
-      isBusy={isBusy}
       safeExitTriggered={safeExitTriggered}
+      onToggleMode={handleToggleMode}
       onTakeSafeExit={handleTakeSafeExit}
-      onPickSection={handlePickSection}
-      onReverifyCloud={() => void handleReverifyCloud()}
     />
   );
 };
