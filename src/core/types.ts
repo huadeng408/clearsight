@@ -19,7 +19,8 @@ export type VerifiedInferenceSource =
   | 'on_device'
   | 'in_cloud'
   | 'firestore_cache'
-  | 'optical_salience';
+  | 'optical_salience'
+  | 'specimen_baseline';
 
 /**
  * Zero-PII public offer pricing parameters extracted strictly from visible public copy.
@@ -114,6 +115,7 @@ export interface PostWindowStep {
 
 export interface CloudContractActuaryReport {
   cacheKey: string;
+  noContractFound?: boolean;
   currencySymbol: string;
   windowUnit: WindowUnit;
   advertisedPriceLabel: string;

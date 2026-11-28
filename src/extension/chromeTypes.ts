@@ -23,7 +23,6 @@ export interface TabScanResponse {
 export interface TermsFetchResponse {
   ok: boolean;
   plainText: string;
-  htmlBase64NoPrefix: string | null;
 }
 
 export interface MinimalChromePort {
@@ -57,6 +56,14 @@ export interface MinimalChromeGlobal {
     query: (opts: { active: boolean; currentWindow: boolean }) => Promise<Array<{ id?: number; url?: string }>>;
     sendMessage: <T = unknown>(tabId: number, msg: ExtensionMessage) => Promise<T>;
     connect: (tabId: number, opts: { name: string }) => MinimalChromePort;
+    onActivated?: {
+      addListener: (cb: () => void) => void;
+      removeListener: (cb: () => void) => void;
+    };
+    onUpdated?: {
+      addListener: (cb: (tabId: number, changeInfo: { status?: string }) => void) => void;
+      removeListener: (cb: (tabId: number, changeInfo: { status?: string }) => void) => void;
+    };
   };
   scripting?: {
     executeScript: (opts: { target: { tabId: number }; files: string[] }) => Promise<unknown>;

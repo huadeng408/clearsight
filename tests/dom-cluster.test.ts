@@ -95,10 +95,15 @@ class MockEl {
   }
 
   public closest(selector: string): MockEl | null {
-    const wanted = selector.toUpperCase();
+    const s = selector.trim();
+    const attrMatch = s.match(/^\[([a-zA-Z0-9_-]+)="([^"]*)"\]$/);
     let cur: MockEl | null = this;
     while (cur) {
-      if (cur.tagName === wanted) return cur;
+      if (attrMatch) {
+        if (cur.attrs.get(attrMatch[1]) === attrMatch[2]) return cur;
+      } else if (cur.tagName === s.toUpperCase()) {
+        return cur;
+      }
       cur = cur.parentElement;
     }
     return null;
@@ -208,6 +213,11 @@ test('Seam S3.4b: Runtime DOM tree scan prioritizes high-z-index modal, excludes
       trappedCardInput,
       loudBtn,
       ghostExit,
+      new MockEl({
+        tagName: 'div',
+        attrs: { 'data-cs-ignore': 'true' },
+        children: [new MockEl({ tagName: 'button', text: 'Uncheck Trap' })],
+      }),
       footerLink,
     ],
   });

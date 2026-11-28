@@ -1,11 +1,110 @@
 /**
  * Chrome MV3 Side Panel Firebase Runtime (`chrome-extension://`).
- * Strictly imports `firebase/auth/web-extension` (ZERO `firebase/app-check`, ZERO `apis.google.com`
- * remote script references) so `dist-ext/` complies 100% with Chrome Web Store MV3 policies!
+ *
+ * - Zero build-time secret embedding and zero remote reCAPTCHA/gapi scripts (100% MV3 compliant).
+ * - Supports runtime App Check activation via `CustomProvider` (`VITE_APPCHECK_CUSTOM_ENDPOINT`
+ *   or `chrome.storage.local` `clearsight_appcheck_debug_token`, including `'true'` auto-UUID generation)
+ *   with `isTokenAutoRefreshEnabled: true`, while skipping activation cleanly on `chrome-extension://`
+ *   when no endpoint/debug token is configured (`SPEC-CLEARSIGHT-V2 §3.2`).
  */
 import { initializeApp, getApps, type FirebaseApp } from 'firebase/app';
+import { CustomProvider, initializeAppCheck, type AppCheckToken } from 'firebase/app-check';
 import { getAuth, signInAnonymously } from 'firebase/auth/web-extension';
 import { ClearSightHybridClient } from '../core/hybridAiClient.ts';
+
+interface ChromeStorageLocalLike {
+  storage?: {
+    local?: {
+      get: (keys: string[]) => Promise<Record<string, unknown>>;
+      set?: (items: Record<string, unknown>) => Promise<void>;
+    };
+  };
+}
+
+function readSyncExtensionAppCheckHint(): string | null {
+  const endpoint = import.meta.env.VITE_APPCHECK_CUSTOM_ENDPOINT as string | undefined;
+  if (endpoint && endpoint.trim()) return endpoint.trim();
+  try {
+    const localHint = globalThis.localStorage?.getItem('clearsight_appcheck_debug_token')?.trim();
+    if (localHint) return localHint;
+  } catch {
+    // Ignore storage restriction
+  }
+  return null;
+}
+
+async function resolveRuntimeDebugToken(): Promise<string | null> {
+  try {
+    const ls = globalThis.localStorage?.getItem('clearsight_appcheck_debug_token')?.trim();
+    if (ls) {
+      if (ls === 'true') {
+        const generated = crypto.randomUUID();
+        globalThis.localStorage?.setItem('clearsight_appcheck_debug_token', generated);
+        return generated;
+      }
+      return ls;
+    }
+  } catch {
+    // Ignore
+  }
+
+  const chromeGlobal = (globalThis as unknown as { chrome?: ChromeStorageLocalLike }).chrome;
+  if (chromeGlobal?.storage?.local?.get) {
+    try {
+      const stored = await chromeGlobal.storage.local.get(['clearsight_appcheck_debug_token']);
+      const val = stored?.clearsight_appcheck_debug_token;
+      if (val === true || val === 'true') {
+        const generated = crypto.randomUUID();
+        await chromeGlobal.storage.local.set?.({ clearsight_appcheck_debug_token: generated });
+        return generated;
+      }
+      if (typeof val === 'string' && val.trim()) {
+        return val.trim();
+      }
+    } catch {
+      // Ignore
+    }
+  }
+  return null;
+}
+
+export async function exchangeExtensionAppCheckToken(app: FirebaseApp): Promise<AppCheckToken> {
+  const customEndpoint = import.meta.env.VITE_APPCHECK_CUSTOM_ENDPOINT as string | undefined;
+  if (customEndpoint && customEndpoint.trim()) {
+    const resp = await fetch(customEndpoint.trim(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ appId: app.options.appId, origin: globalThis.location?.origin ?? '' }),
+    });
+    if (!resp.ok) {
+      throw new Error(`Custom App Check endpoint returned HTTP ${resp.status}`);
+    }
+    const data = (await resp.json()) as { token: string; expireTimeMillis: number };
+    return { token: data.token, expireTimeMillis: data.expireTimeMillis };
+  }
+
+  const debugToken = await resolveRuntimeDebugToken();
+  if (!debugToken) {
+    throw new Error('No extension App Check debug token configured in runtime storage.');
+  }
+
+  const { projectId, appId, apiKey } = app.options;
+  const url = `https://content-firebaseappcheck.googleapis.com/v1/projects/${projectId}/apps/${appId}:exchangeDebugToken?key=${apiKey}`;
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ debug_token: debugToken }),
+  });
+  if (!resp.ok) {
+    throw new Error(`App Check debug token exchange failed (${resp.status})`);
+  }
+  const body = (await resp.json()) as { token: string; ttl: string };
+  const ttlSeconds = parseFloat(String(body.ttl || '3600s').replace(/s$/, '')) || 3600;
+  return {
+    token: body.token,
+    expireTimeMillis: Date.now() + ttlSeconds * 1000,
+  };
+}
 
 function initExtensionFirebaseApp(): FirebaseApp | null {
   const apiKey = import.meta.env.VITE_FIREBASE_API_KEY as string | undefined;
@@ -13,16 +112,32 @@ function initExtensionFirebaseApp(): FirebaseApp | null {
   const appId = import.meta.env.VITE_FIREBASE_APP_ID as string | undefined;
   if (!apiKey || !projectId || !appId) return null;
 
-  return getApps().length > 0
-    ? getApps()[0]
-    : initializeApp({
-        apiKey,
-        authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN as string | undefined,
-        projectId,
-        storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET as string | undefined,
-        messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID as string | undefined,
-        appId,
+  const app =
+    getApps().length > 0
+      ? getApps()[0]
+      : initializeApp({
+          apiKey,
+          authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN as string | undefined,
+          projectId,
+          storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET as string | undefined,
+          messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID as string | undefined,
+          appId,
+        });
+
+  if (readSyncExtensionAppCheckHint()) {
+    try {
+      initializeAppCheck(app, {
+        provider: new CustomProvider({
+          getToken: () => exchangeExtensionAppCheckToken(app),
+        }),
+        isTokenAutoRefreshEnabled: true,
       });
+    } catch {
+      // Already initialized
+    }
+  }
+
+  return app;
 }
 
 const extApp = initExtensionFirebaseApp();

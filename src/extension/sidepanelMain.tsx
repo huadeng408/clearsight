@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../styles/design-system.css';
-import { SPECIMENS } from '../core/specimens.ts';
 import { extHybridClient } from './firebaseExtRuntime.ts';
+import { formatSidePanelStatus } from '../core/telemetryLabels.ts';
 import type {
   CloudContractActuaryReport,
   EdgeShieldReport,
@@ -19,27 +19,53 @@ import type {
 const chromeApi = (globalThis as unknown as { chrome?: MinimalChromeGlobal }).chrome;
 
 const SidePanelBootstrap: React.FC = () => {
-  const defaultSpec = SPECIMENS['annual-clawback'];
-  const [shield, setShield] = useState<EdgeShieldReport>(defaultSpec.seedShield);
-  const [actuary, setActuary] = useState<CloudContractActuaryReport | null>(defaultSpec.seedActuary);
+  const [shield, setShield] = useState<EdgeShieldReport | null>(null);
+  const [actuary, setActuary] = useState<CloudContractActuaryReport | null>(null);
   const [modePref, setModePref] = useState<HybridModePreference>('prefer_on_device');
   const [activeTabId, setActiveTabId] = useState<number | null>(null);
-  const [statusText, setStatusText] = useState<string>('Hybrid Lens On');
+  const [statusText, setStatusText] = useState<string>('Scanning…');
+  const [emptyReason, setEmptyReason] = useState<string>(
+    'Open any subscription or checkout page to run ClearSight.',
+  );
   const [safeExitTriggered, setSafeExitTriggered] = useState<boolean>(false);
 
-  // Retain lifecycle Port in a ref so GC never disconnects while Side Panel stays open
   const lifecyclePortRef = useRef<MinimalChromePort | null>(null);
+  const modePrefRef = useRef<HybridModePreference>(modePref);
+  modePrefRef.current = modePref;
+
+  const resetToEmptyTabState = (status: string, reason: string) => {
+    lifecyclePortRef.current?.disconnect?.();
+    lifecyclePortRef.current = null;
+    setActiveTabId(null);
+    setShield(null);
+    setActuary(null);
+    setSafeExitTriggered(false);
+    setStatusText(status);
+    setEmptyReason(reason);
+  };
 
   const scanActiveBrowserTab = async (modeToUse: HybridModePreference) => {
     if (!chromeApi?.tabs?.query || !chromeApi?.tabs?.sendMessage) {
+      resetToEmptyTabState('Standby', 'Open on a subscription checkout tab to audit.');
       return;
     }
+
     setStatusText('Scanning…');
+    setSafeExitTriggered(false);
+
     try {
       const tabs = await chromeApi.tabs.query({ active: true, currentWindow: true });
       const tab = tabs[0];
-      if (!tab?.id || !tab.url || /^(chrome|edge|about):/i.test(tab.url)) {
-        setStatusText('Preview Mode');
+      if (
+        !tab?.id ||
+        !tab.url ||
+        /^(chrome|edge|about|devtools|view-source|chrome-extension):/i.test(tab.url) ||
+        /^https:\/\/chromewebstore\.google\.com/i.test(tab.url)
+      ) {
+        resetToEmptyTabState(
+          'Protected Tab',
+          'Browser internal pages cannot be inspected by extensions.',
+        );
         return;
       }
       setActiveTabId(tab.id);
@@ -61,8 +87,8 @@ const SidePanelBootstrap: React.FC = () => {
         }
       }
 
-      if (!scanResp?.ok) {
-        setStatusText('Hybrid Lens On');
+      if (!scanResp?.ok || scanResp.cluster.controls.length === 0) {
+        resetToEmptyTabState('No Checkout', 'No subscription controls detected on this page.');
         return;
       }
 
@@ -72,11 +98,9 @@ const SidePanelBootstrap: React.FC = () => {
       const nextShield = await extHybridClient.runEdgeUiShield(scanResp.cluster, modeToUse);
       setShield(nextShield);
 
-      // Never pin specimen $405.92 numbers onto an unrelated webpage without offer/contract signals
       let nextActuary: CloudContractActuaryReport | null = null;
       if (modeToUse === 'prefer_on_device' && scanResp.cluster.hasOfferSignals) {
         let termsPlain = scanResp.cluster.inlineTermsText ?? '';
-        let htmlBase64: string | null = null;
         if (!termsPlain && scanResp.cluster.discoveredTermsUrl && chromeApi.runtime?.sendMessage) {
           const fetched = await chromeApi.runtime.sendMessage<TermsFetchResponse>({
             type: 'CLEARSIGHT_FETCH_TERMS_URL',
@@ -84,17 +108,17 @@ const SidePanelBootstrap: React.FC = () => {
           });
           if (fetched?.ok) {
             termsPlain = fetched.plainText;
-            htmlBase64 = fetched.htmlBase64NoPrefix;
           }
         }
         if (termsPlain || scanResp.cluster.discoveredTermsUrl) {
           try {
-            nextActuary = await extHybridClient.runCloudContractActuary({
+            const candidate = await extHybridClient.runCloudContractActuary({
               offer: scanResp.cluster.extractedOffer,
               rawTermsText: termsPlain,
               externalTermsUrl: scanResp.cluster.discoveredTermsUrl,
-              htmlBase64NoPrefix: htmlBase64,
+              unassumedOffer: scanResp.cluster.extractedOffer.recurringPrice <= 0,
             });
+            nextActuary = candidate.noContractFound ? null : candidate;
           } catch {
             nextActuary = null;
           }
@@ -107,15 +131,30 @@ const SidePanelBootstrap: React.FC = () => {
         shield: nextShield,
         actuary: nextActuary,
       });
-      setStatusText('Hybrid Lens On');
+      setStatusText(formatSidePanelStatus(nextShield.meta.inferenceSource));
     } catch {
-      setStatusText('Local Shield');
+      resetToEmptyTabState('Restricted Tab', 'Unable to access controls on this tab.');
     }
   };
 
   useEffect(() => {
-    void scanActiveBrowserTab(modePref);
+    void scanActiveBrowserTab(modePrefRef.current);
+
+    const handleTabActivated = () => {
+      void scanActiveBrowserTab(modePrefRef.current);
+    };
+    const handleTabUpdated = (_tabId: number, changeInfo: { status?: string }) => {
+      if (changeInfo.status === 'complete') {
+        void scanActiveBrowserTab(modePrefRef.current);
+      }
+    };
+
+    chromeApi?.tabs?.onActivated?.addListener(handleTabActivated);
+    chromeApi?.tabs?.onUpdated?.addListener(handleTabUpdated);
+
     return () => {
+      chromeApi?.tabs?.onActivated?.removeListener(handleTabActivated);
+      chromeApi?.tabs?.onUpdated?.removeListener(handleTabUpdated);
       lifecyclePortRef.current?.disconnect?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -141,6 +180,7 @@ const SidePanelBootstrap: React.FC = () => {
       actuary={actuary}
       modePref={modePref}
       statusText={statusText}
+      emptyReason={emptyReason}
       safeExitTriggered={safeExitTriggered}
       onToggleMode={handleToggleMode}
       onTakeSafeExit={handleTakeSafeExit}

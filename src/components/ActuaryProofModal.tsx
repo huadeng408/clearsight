@@ -1,6 +1,7 @@
 import React from 'react';
 import { RefreshCw, X } from 'lucide-react';
 import type { CloudContractActuaryReport } from '../core/types.ts';
+import { formatModalRuntimeSubtitle } from '../core/telemetryLabels.ts';
 
 interface ActuaryProofModalProps {
   report: CloudContractActuaryReport;
@@ -19,10 +20,11 @@ export const ActuaryProofModal: React.FC<ActuaryProofModalProps> = ({
   onRunLiveCloudPython,
   onClose,
 }) => {
-  const sourceLabel =
-    report.meta.inferenceSource === 'firestore_cache'
-      ? 'Cloud Firestore Crowd-Shield Cache'
-      : 'Firebase AI Logic · Cloud Python Sandbox';
+  const subtitle = formatModalRuntimeSubtitle({
+    source: report.meta.inferenceSource,
+    modelUsed: report.meta.modelUsed,
+    latencyMs: report.meta.latencyMs,
+  });
 
   return (
     <div className="cs-modal-backdrop" onClick={onClose} role="dialog" aria-modal="true">
@@ -31,7 +33,7 @@ export const ActuaryProofModal: React.FC<ActuaryProofModalProps> = ({
           <div>
             <h2 className="cs-modal-title">Cloud Python Actuary Proof</h2>
             <p style={{ fontSize: '14px', color: 'var(--ink-secondary)', marginTop: '2px' }}>
-              {sourceLabel} · {report.meta.modelUsed} · {report.meta.latencyMs} ms
+              {subtitle}
             </p>
           </div>
           <button type="button" className="cs-ghost-btn" onClick={onClose} aria-label="Close modal">
@@ -40,7 +42,15 @@ export const ActuaryProofModal: React.FC<ActuaryProofModalProps> = ({
           </button>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '12px',
+            flexWrap: 'wrap',
+          }}
+        >
           <span className="mono" style={{ fontSize: '13.5px', color: 'var(--ink-secondary)' }}>
             Composite Hash: {report.cacheKey.slice(0, 20)}…
           </span>
@@ -52,7 +62,9 @@ export const ActuaryProofModal: React.FC<ActuaryProofModalProps> = ({
             data-testid="run-live-cloud-python-btn"
           >
             <RefreshCw size={15} />
-            <span>{isLiveRunning ? 'Running Cloud Python Sandbox…' : 'Re-Verify Live in Cloud Python'}</span>
+            <span>
+              {isLiveRunning ? 'Running Cloud Python Sandbox…' : 'Re-Verify Live in Cloud Python'}
+            </span>
           </button>
         </div>
 

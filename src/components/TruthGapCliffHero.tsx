@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowRight, Check } from 'lucide-react';
+import { ArrowRight, Check, ShieldCheck } from 'lucide-react';
 import type { CloudContractActuaryReport } from '../core/types.ts';
 
 interface TruthGapCliffHeroProps {
@@ -21,33 +21,77 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
   addonRemovedSavings = 0,
   onOpenProofModal,
 }) => {
+  if (report.noContractFound || report.ambushLiabilityAmount <= 0) {
+    return (
+      <div className="cs-standby-panel" data-testid="no-contract-panel">
+        <div className="cs-standby-icon" style={{ background: 'var(--jade-bg)', color: 'var(--jade)' }}>
+          <ShieldCheck size={25} />
+        </div>
+        <h3 className="cs-standby-title">No Subscription Billing Cliff Found</h3>
+        <p className="cs-standby-copy">
+          Cloud Python audited the target source and found zero recurring subscription locks or
+          early-termination penalties.
+        </p>
+        <button
+          type="button"
+          className="cs-verified-pill-btn mono"
+          onClick={onOpenProofModal}
+          data-testid="open-python-proof-btn"
+        >
+          <Check size={15} strokeWidth={2.6} color="#0D7A5F" aria-hidden="true" />
+          <span>View Python Audit Proof</span>
+        </button>
+      </div>
+    );
+  }
+
   const adjustedAmbush = Math.max(
     0,
     Number((report.ambushLiabilityAmount - addonRemovedSavings).toFixed(2)),
   );
   const adjustedAnnual = Math.max(
     adjustedAmbush,
-    Number((report.annualMaxExposure - addonRemovedSavings * 12).toFixed(2)),
+    Number(
+      (
+        report.annualMaxExposure -
+        (report.windowUnit === 'hours' ? addonRemovedSavings : addonRemovedSavings * 12)
+      ).toFixed(2),
+    ),
   );
 
-  // viewBox width = 520px <= 558px desktop card inner width, guaranteeing >= 1.0x scale (rendered SVG text >= 14.5px!)
+  const isHourWindow = report.windowUnit === 'hours';
   const windowUnits = Math.max(2, report.windowEndDay || 14);
-  const clampedCutoff = Math.max(1, Math.min(windowUnits - 1, report.safeCutoffDay));
-  const rawRatio = clampedCutoff / windowUnits;
-  // Bound cutoffX in [148..176] inside [40..348] so BOTH Safe Window (>=108px) and Trap Zone (>=172px) fit labels cleanly
-  const cutoffX = Math.round(40 + Math.max(0.35, Math.min(0.44, rawRatio)) * 308);
+  const isFullWindowSafe = report.safeCutoffDay >= windowUnits;
+
+  const bracketEndX = isFullWindowSafe ? 256 : 348;
+  const cutoffX = isFullWindowSafe
+    ? bracketEndX
+    : Math.round(
+        40 +
+          Math.max(0.35, Math.min(0.45, Math.max(1, report.safeCutoffDay) / windowUnits)) *
+            (bracketEndX - 40),
+      );
+
   const safeWidth = cutoffX - 40;
-  const trapWidth = 348 - cutoffX;
+  const trapZoneEndX = isFullWindowSafe ? 504 : bracketEndX;
+  const trapWidth = trapZoneEndX - cutoffX;
   const safeCenterX = Math.round(40 + safeWidth / 2);
   const trapCenterX = Math.round(cutoffX + trapWidth / 2);
 
-  const isHourWindow = report.windowUnit === 'hours';
+  const bracketHeaderText = isFullWindowSafe
+    ? isHourWindow
+      ? `Advertised ${windowUnits}h Free Window`
+      : `Advertised ${windowUnits}-Day Free Window`
+    : report.windowBannerLabel;
+
   const ambushHeadline = isHourWindow
-    ? `Owe ${formatMoney(report.currencySymbol, adjustedAmbush)}`
+    ? `Hr ${report.ambushDay}+: ${formatMoney(report.currencySymbol, adjustedAmbush)}`
     : `Day ${report.ambushDay}: ${formatMoney(report.currencySymbol, adjustedAmbush)}`;
   const ambushSubline = isHourWindow
-    ? 'Locked past 24h cutoff'
-    : `Missed ${Math.max(1, windowUnits - report.safeCutoffDay)}-day notice`;
+    ? `Past ${report.safeCutoffDay}h free window`
+    : isFullWindowSafe
+      ? `Locked after Day ${report.safeCutoffDay}`
+      : `Missed ${Math.max(1, windowUnits - report.safeCutoffDay)}-day notice`;
 
   const step1Y = 66;
   const step2Y = adjustedAnnual > adjustedAmbush * 1.05 ? 52 : 66;
@@ -87,13 +131,13 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
           aria-label={`Billing liability cliff jumping from ${report.advertisedPriceLabel} to ${formatMoney(report.currencySymbol, adjustedAmbush)}`}
         >
           <path
-            d="M 40 28 L 40 20 L 348 20 L 348 28"
+            d={`M 40 28 L 40 20 L ${bracketEndX} 20 L ${bracketEndX} 28`}
             fill="none"
             stroke="#7C828D"
             strokeWidth="1.6"
           />
           <text
-            x="194"
+            x={Math.round((40 + bracketEndX) / 2)}
             y="15"
             textAnchor="middle"
             fontSize="14.5"
@@ -101,7 +145,7 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
             fill="#525760"
             fontFamily="Inter, sans-serif"
           >
-            {report.windowBannerLabel}
+            {bracketHeaderText}
           </text>
 
           <line x1="40" y1="154" x2="504" y2="154" stroke="#D5D7DD" strokeWidth="1.5" />
@@ -131,13 +175,13 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
             {report.advertisedPriceLabel}
           </text>
 
-          {/* Trap Ambush Zone Inside Advertised Window */}
+          {/* Trap Ambush Zone */}
           <rect x={cutoffX} y={step1Y} width={trapWidth} height={154 - step1Y} fill="#FDF1F0" />
           <text
             x={trapCenterX}
-            y="98"
+            y="102"
             textAnchor="middle"
-            fontSize="15"
+            fontSize="14.5"
             fontWeight="700"
             fill="#C8322B"
             fontFamily="Inter, sans-serif"
@@ -146,7 +190,7 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
           </text>
           <text
             x={trapCenterX}
-            y="119"
+            y="123"
             textAnchor="middle"
             fontSize="14.5"
             fontWeight="500"
@@ -156,54 +200,61 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
             {ambushSubline}
           </text>
 
-          {/* Post-Break Staircase Fill */}
-          <path
-            d={`M 370 ${step1Y} L 414 ${step1Y} L 414 ${step2Y} L 458 ${step2Y} L 458 ${step3Y} L 504 ${step3Y} L 504 154 L 370 154 Z`}
-            fill="#FDF1F0"
-            opacity="0.55"
-          />
+          {!isFullWindowSafe && (
+            <>
+              <path
+                d={`M 370 ${step1Y} L 414 ${step1Y} L 414 ${step2Y} L 458 ${step2Y} L 458 ${step3Y} L 504 ${step3Y} L 504 154 L 370 154 Z`}
+                fill="#FDF1F0"
+                opacity="0.55"
+              />
+              <text
+                x="359"
+                y="158"
+                textAnchor="middle"
+                fontSize="14.5"
+                fontWeight="700"
+                fill="#7C828D"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                //
+              </text>
+              <path
+                d={`M 370 ${step1Y} L 414 ${step1Y} L 414 ${step2Y} L 458 ${step2Y} L 458 ${step3Y} L 504 ${step3Y}`}
+                fill="none"
+                stroke="#C8322B"
+                strokeWidth="3.2"
+                strokeLinejoin="round"
+              />
+            </>
+          )}
 
           {/* Safe Flat Line */}
           <line x1="40" y1="152" x2={cutoffX} y2="152" stroke="#0D7A5F" strokeWidth="4" />
 
           {/* 90-Degree Vertical Ambush Cliff Wall */}
           <path
-            d={`M ${cutoffX} 152 L ${cutoffX} ${step1Y} L 348 ${step1Y}`}
+            d={
+              isFullWindowSafe
+                ? `M ${cutoffX} 152 L ${cutoffX} ${step1Y} L 430 ${step1Y} L 430 ${step2Y} L 504 ${step2Y}`
+                : `M ${cutoffX} 152 L ${cutoffX} ${step1Y} L ${bracketEndX} ${step1Y}`
+            }
             fill="none"
             stroke="#C8322B"
             strokeWidth="4"
             strokeLinejoin="round"
           />
 
-          {/* Break-Axis // Symbol + Post-Window Staircase */}
-          <text
-            x="359"
-            y="158"
-            textAnchor="middle"
-            fontSize="14.5"
-            fontWeight="700"
-            fill="#7C828D"
-            fontFamily="JetBrains Mono, monospace"
-          >
-            //
-          </text>
-          <path
-            d={`M 370 ${step1Y} L 414 ${step1Y} L 414 ${step2Y} L 458 ${step2Y} L 458 ${step3Y} L 504 ${step3Y}`}
-            fill="none"
-            stroke="#C8322B"
-            strokeWidth="3.2"
-            strokeLinejoin="round"
-          />
           <text
             x="502"
-            y={Math.max(28, step3Y - 8)}
+            y={Math.max(28, (isFullWindowSafe ? step2Y : step3Y) - 8)}
             textAnchor="end"
             fontSize="14.5"
             fontWeight="700"
             fill="#C8322B"
             fontFamily="JetBrains Mono, monospace"
           >
-            {formatMoney(report.currencySymbol, Math.round(adjustedAnnual))}/yr
+            {formatMoney(report.currencySymbol, Math.round(adjustedAnnual))}
+            {isHourWindow ? ' max' : '/yr'}
           </text>
 
           <circle cx={cutoffX} cy="152" r="6" fill="#0D7A5F" stroke="#FFFFFF" strokeWidth="2" />
@@ -231,17 +282,19 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
           >
             {report.safeCutoffLabel}
           </text>
-          <text
-            x="348"
-            y="179"
-            textAnchor="end"
-            fontSize="14.5"
-            fontWeight="600"
-            fill="#525760"
-            fontFamily="Inter, sans-serif"
-          >
-            {isHourWindow ? '24h+' : `Day ${windowUnits}`}
-          </text>
+          {!isFullWindowSafe && (
+            <text
+              x={bracketEndX}
+              y="179"
+              textAnchor="end"
+              fontSize="14.5"
+              fontWeight="600"
+              fill="#525760"
+              fontFamily="Inter, sans-serif"
+            >
+              {isHourWindow ? `${windowUnits}h` : `Day ${windowUnits}`}
+            </text>
+          )}
           <text
             x="504"
             y="179"
@@ -251,7 +304,7 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
             fill="#7C828D"
             fontFamily="Inter, sans-serif"
           >
-            Mo 12
+            {isHourWindow ? `After ${windowUnits}h` : 'Mo 12'}
           </text>
         </svg>
       </div>

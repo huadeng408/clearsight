@@ -1,8 +1,9 @@
 /**
  * ClearSight `@firebase/ai@3.1.0` Hybrid Runtime Bridge (SPEC-CLEARSIGHT-V2 §3).
  *
- * Platform-neutral core: contains ZERO `firebase/app-check` or web `firebase/auth` imports so
- * Chrome MV3 Side Panel bundles contain zero remote script URLs (`apis.google.com` / `recaptcha`).
+ * Uses the official Firebase AI Logic Hybrid Inference SDK (`InferenceMode.PREFER_ON_DEVICE`
+ * and `InferenceMode.ONLY_ON_DEVICE`) directly with zero raw `window.LanguageModel` bypasses
+ * and zero binary/HTML `inlineData` egress.
  */
 import type { FirebaseApp } from 'firebase/app';
 import {
@@ -13,7 +14,6 @@ import {
   InferenceSource,
   type AI,
   type GenerativeModel,
-  type Part,
 } from 'firebase/ai';
 import type {
   BillingPeriod,
@@ -25,6 +25,7 @@ import type {
   EdgeShieldReport,
   HybridModePreference,
   OfferPricingContext,
+  VerifiedInferenceSource,
 } from './types.ts';
 import {
   assertZeroPiiEgress,
@@ -126,23 +127,14 @@ const PLAIN_EDGE_JSON_SCHEMA = {
   },
 };
 
-interface ChromePromptSession {
-  prompt: (input: string, options?: Record<string, unknown>) => Promise<string>;
-  clone?: () => Promise<ChromePromptSession>;
-  destroy?: () => void;
-}
-
-interface ChromeLanguageModelGlobal {
-  availability?: (opts?: unknown) => Promise<string>;
-  create: (opts?: unknown) => Promise<ChromePromptSession>;
-}
-
 export function offerToEdgeSummary(offer: OfferPricingContext): EdgeExtractedOfferSummary {
   return {
     currencySymbol: offer.currencySymbol,
     advertisedClaimPrice: offer.introPrice,
     advertisedWindowLabel:
-      offer.windowUnit === 'hours' ? `First ${offer.trialDuration}h Window` : `${offer.trialDuration}-Day Trial`,
+      offer.windowUnit === 'hours'
+        ? `First ${offer.trialDuration}h Window`
+        : `${offer.trialDuration}-Day Trial`,
     recurringPrice: offer.recurringPrice,
     billingPeriod: offer.billingPeriod,
     precheckedAddonPrice: offer.precheckedAddonPrice,
@@ -208,6 +200,27 @@ function parseAndValidateEdgeJson(
   return { controls, extractedOffer };
 }
 
+function assembleEdgeShieldReport(params: {
+  validated: { controls: EdgeControlVerdictItem[]; extractedOffer: EdgeExtractedOfferSummary };
+  equalSizeCssBlind: boolean;
+  source: VerifiedInferenceSource;
+  t0: number;
+}): EdgeShieldReport {
+  const { validated, equalSizeCssBlind, source, t0 } = params;
+  const isLocal = source === 'on_device' || source === 'optical_salience';
+  return {
+    controls: validated.controls,
+    extractedOffer: validated.extractedOffer,
+    equalSizeCssBlindDetected: equalSizeCssBlind,
+    meta: {
+      inferenceSource: source,
+      latencyMs: Math.max(1, Math.round(performance.now() - t0)),
+      zeroNetworkBytes: isLocal,
+      zeroPrivateInputsRead: true,
+    },
+  };
+}
+
 function extractRawPartsFromResponse(response: object): RawCandidatePart[] {
   if (!('candidates' in response)) return [];
   const cands = (response as { candidates?: unknown }).candidates;
@@ -227,7 +240,7 @@ export function buildOpticalFallbackShieldReport(
 
   const items: EdgeControlVerdictItem[] = cluster.controls.map((ctrl) => {
     if (ctrl.role === 'checkbox' && ctrl.defaultChecked) {
-      const hasDoubleNeg = /\b(do not uncheck|prefer not|unless you|opt out|retain)\b/i.test(
+      const hasDoubleNeg = /\b(do not uncheck|do not deselect|prefer not|unless you|opt out|retain)\b/i.test(
         ctrl.visibleText,
       );
       return {
@@ -304,7 +317,6 @@ export interface HybridClientConfig {
 
 export class ClearSightHybridClient {
   private readonly ai: AI | null = null;
-  private warmNanoRootSession: ChromePromptSession | null = null;
   private readonly inFlightByKey = new Map<string, Promise<EdgeShieldReport>>();
   public readonly repository: FirestoreActuaryRepository;
   private readonly modelResolver: () => { primary: string; fallback: string };
@@ -319,65 +331,47 @@ export class ClearSightHybridClient {
       (() => ({ primary: 'gemini-3.5-flash-lite', fallback: 'gemini-3.8-flash' }));
   }
 
-  private getChromeLanguageModel(): ChromeLanguageModelGlobal | null {
-    const g = globalThis as unknown as {
-      LanguageModel?: ChromeLanguageModelGlobal;
-      ai?: { languageModel?: ChromeLanguageModelGlobal };
-    };
-    return g.LanguageModel ?? g.ai?.languageModel ?? null;
-  }
-
-  private async runWarmLocalNano(
-    promptPayload: string,
-    fallbackOffer: OfferPricingContext,
-  ): Promise<{ controls: EdgeControlVerdictItem[]; extractedOffer: EdgeExtractedOfferSummary } | null> {
-    const lm = this.getChromeLanguageModel();
-    if (!lm || typeof lm.create !== 'function') return null;
-
-    if (!this.warmNanoRootSession) {
-      this.warmNanoRootSession = await lm.create({
-        expectedInputs: [{ type: 'text', languages: ['en'] }],
-        expectedOutputs: [{ type: 'text', languages: ['en'] }],
+  private buildEdgeOnDeviceParams() {
+    return {
+      createOptions: {
+        expectedInputs: [{ type: 'text' as const, languages: ['en'] }],
+        expectedOutputs: [{ type: 'text' as const, languages: ['en'] }],
         initialPrompts: [
-          { role: 'system', content: [{ type: 'text', value: EDGE_SHIELD_SYSTEM_PROMPT }] },
+          { role: 'system' as const, content: [{ type: 'text' as const, value: EDGE_SHIELD_SYSTEM_PROMPT }] },
         ],
-      });
-    }
-
-    const session =
-      typeof this.warmNanoRootSession.clone === 'function'
-        ? await this.warmNanoRootSession.clone()
-        : this.warmNanoRootSession;
-
-    try {
-      const raw = await session.prompt(promptPayload, {
+      },
+      promptOptions: {
         responseConstraint: PLAIN_EDGE_JSON_SCHEMA,
-        omitResponseConstraintInput: true,
-      });
-      return parseAndValidateEdgeJson(raw, fallbackOffer);
-    } finally {
-      if (session !== this.warmNanoRootSession && typeof session.destroy === 'function') {
-        session.destroy();
-      }
-    }
+        ...({ omitResponseConstraintInput: true } as Record<string, unknown>),
+      },
+    };
   }
 
   /**
-   * Stage 1: On-Device UI Shield (`PREFER_ON_DEVICE` default + `ONLY_ON_DEVICE` air-gap).
+   * Stage 1: Official `@firebase/ai` Hybrid Inference SDK (`InferenceMode.PREFER_ON_DEVICE`
+   * default with automatic cloud fallback, or `InferenceMode.ONLY_ON_DEVICE` strict air-gap).
    */
   public async runEdgeUiShield(
     cluster: ControlClusterSnapshot,
     modePref: HybridModePreference = 'prefer_on_device',
   ): Promise<EdgeShieldReport> {
-    const compactControls = cluster.controls.map((c) => ({
-      controlId: c.controlId,
-      role: c.role,
-      text: scrubPersonalIdentifiers(c.visibleText).sanitizedText,
-      areaRatio: c.areaRatioVsLargest,
-      contrast: c.wcagContrastMin,
-      checked: c.defaultChecked,
-    }));
-    const promptPayload = `Offer heading: ${scrubPersonalIdentifiers(cluster.containerHeading).sanitizedText}\nControls:\n${JSON.stringify(compactControls)}`;
+    const redactedSpans: string[] = [];
+    const compactControls = cluster.controls.map((c) => {
+      const scrubbed = scrubPersonalIdentifiers(c.visibleText);
+      redactedSpans.push(...scrubbed.redactedSpans);
+      return {
+        controlId: c.controlId,
+        role: c.role,
+        text: scrubbed.sanitizedText,
+        areaRatio: c.areaRatioVsLargest,
+        contrast: c.wcagContrastMin,
+        checked: c.defaultChecked,
+      };
+    });
+    const headingScrubbed = scrubPersonalIdentifiers(cluster.containerHeading);
+    redactedSpans.push(...headingScrubbed.redactedSpans);
+
+    const promptPayload = `Offer heading: ${headingScrubbed.sanitizedText}\nControls:\n${JSON.stringify(compactControls)}`;
     const dedupeKey = `${modePref}:${promptPayload}`;
 
     const existing = this.inFlightByKey.get(dedupeKey);
@@ -386,103 +380,73 @@ export class ClearSightHybridClient {
     const task = (async (): Promise<EdgeShieldReport> => {
       const t0 = performance.now();
       const equalSizeCssBlind = hasEqualSizeConfirmshamingGeometry(cluster.controls);
+      const onDeviceParams = this.buildEdgeOnDeviceParams();
 
-      // 1. Warm cloned Chrome Gemini Nano session (0 network bytes)
-      try {
-        const localOut = await this.runWarmLocalNano(promptPayload, cluster.extractedOffer);
-        if (localOut) {
-          return {
-            controls: localOut.controls,
-            extractedOffer: localOut.extractedOffer,
-            equalSizeCssBlindDetected: equalSizeCssBlind,
-            meta: {
-              inferenceSource: 'on_device',
-              latencyMs: Math.max(1, Math.round(performance.now() - t0)),
-              zeroNetworkBytes: true,
-              zeroPrivateInputsRead: true,
-            },
-          };
-        }
-      } catch {
-        this.warmNanoRootSession = null;
-      }
-
-      // 2. Official @firebase/ai PREFER_ON_DEVICE / ONLY_IN_CLOUD fallback when modePref === 'prefer_on_device'
-      if (modePref === 'prefer_on_device' && this.ai) {
-        assertZeroPiiEgress(promptPayload);
-        const { primary } = this.modelResolver();
-        try {
-          const preferModel: GenerativeModel = getGenerativeModel(this.ai, {
-            mode: InferenceMode.PREFER_ON_DEVICE,
-            onDeviceParams: {
-              createOptions: {
-                expectedInputs: [{ type: 'text', languages: ['en'] }],
-                expectedOutputs: [{ type: 'text', languages: ['en'] }],
-                initialPrompts: [
-                  { role: 'system', content: [{ type: 'text', value: EDGE_SHIELD_SYSTEM_PROMPT }] },
-                ],
-              },
-              promptOptions: {
-                responseConstraint: PLAIN_EDGE_JSON_SCHEMA,
-                ...({ omitResponseConstraintInput: true } as Record<string, unknown>),
-              },
-            },
-            inCloudParams: {
-              model: primary,
-              systemInstruction: EDGE_SHIELD_SYSTEM_PROMPT,
-              generationConfig: {
-                responseMimeType: 'application/json',
-                responseJsonSchema: PLAIN_EDGE_JSON_SCHEMA,
-              },
-            },
-          });
-          const res = await preferModel.generateContent(promptPayload);
-          const validated = parseAndValidateEdgeJson(res.response.text(), cluster.extractedOffer);
-          if (validated) {
-            const isLocal = res.response.inferenceSource === InferenceSource.ON_DEVICE;
-            return {
-              controls: validated.controls,
-              extractedOffer: validated.extractedOffer,
-              equalSizeCssBlindDetected: equalSizeCssBlind,
-              meta: {
-                inferenceSource: isLocal ? 'on_device' : 'in_cloud',
-                latencyMs: Math.max(1, Math.round(performance.now() - t0)),
-                zeroNetworkBytes: isLocal,
-                zeroPrivateInputsRead: true,
-              },
-            };
-          }
-        } catch {
-          // If Chrome's local Nano crashed with NotSupportedError inside PREFER_ON_DEVICE, retry pure cloud
+      if (this.ai) {
+        if (modePref === 'only_on_device') {
           try {
-            const cloudModel: GenerativeModel = getGenerativeModel(this.ai, {
-              mode: InferenceMode.ONLY_IN_CLOUD,
-              inCloudParams: {
-                model: primary,
-                systemInstruction: EDGE_SHIELD_SYSTEM_PROMPT,
-                generationConfig: {
-                  responseMimeType: 'application/json',
-                  responseJsonSchema: PLAIN_EDGE_JSON_SCHEMA,
-                },
-              },
+            const strictLocalModel: GenerativeModel = getGenerativeModel(this.ai, {
+              mode: InferenceMode.ONLY_ON_DEVICE,
+              onDeviceParams,
             });
-            const res = await cloudModel.generateContent(promptPayload);
+            const res = await strictLocalModel.generateContent(promptPayload);
             const validated = parseAndValidateEdgeJson(res.response.text(), cluster.extractedOffer);
             if (validated) {
-              return {
-                controls: validated.controls,
-                extractedOffer: validated.extractedOffer,
-                equalSizeCssBlindDetected: equalSizeCssBlind,
-                meta: {
-                  inferenceSource: 'in_cloud',
-                  latencyMs: Math.max(1, Math.round(performance.now() - t0)),
-                  zeroNetworkBytes: false,
-                  zeroPrivateInputsRead: true,
-                },
-              };
+              return assembleEdgeShieldReport({
+                validated,
+                equalSizeCssBlind,
+                source: 'on_device',
+                t0,
+              });
             }
           } catch {
-            // Offline fallback below
+            // Strict air-gap: never touch cloud; fall back to local optical salience below
+          }
+        } else {
+          assertZeroPiiEgress(promptPayload, redactedSpans);
+          const { primary } = this.modelResolver();
+          const inCloudParams = {
+            model: primary,
+            systemInstruction: EDGE_SHIELD_SYSTEM_PROMPT,
+            generationConfig: {
+              responseMimeType: 'application/json',
+              responseJsonSchema: PLAIN_EDGE_JSON_SCHEMA,
+            },
+          };
+
+          try {
+            const hybridModel: GenerativeModel = getGenerativeModel(this.ai, {
+              mode: InferenceMode.PREFER_ON_DEVICE,
+              onDeviceParams,
+              inCloudParams,
+            });
+            const res = await hybridModel.generateContent(promptPayload);
+            const validated = parseAndValidateEdgeJson(res.response.text(), cluster.extractedOffer);
+            if (validated) {
+              const src: VerifiedInferenceSource =
+                res.response.inferenceSource === InferenceSource.ON_DEVICE ? 'on_device' : 'in_cloud';
+              return assembleEdgeShieldReport({ validated, equalSizeCssBlind, source: src, t0 });
+            }
+          } catch {
+            // Fulfill PREFER_ON_DEVICE fallback if Chrome's local createSession() threw InvalidStateError
+            try {
+              const cloudFallbackModel: GenerativeModel = getGenerativeModel(this.ai, {
+                mode: InferenceMode.ONLY_IN_CLOUD,
+                inCloudParams,
+              });
+              const res = await cloudFallbackModel.generateContent(promptPayload);
+              const validated = parseAndValidateEdgeJson(res.response.text(), cluster.extractedOffer);
+              if (validated) {
+                return assembleEdgeShieldReport({
+                  validated,
+                  equalSizeCssBlind,
+                  source: 'in_cloud',
+                  t0,
+                });
+              }
+            } catch {
+              // Offline fallback below
+            }
           }
         }
       }
@@ -503,14 +467,15 @@ export class ClearSightHybridClient {
 
   /**
    * Stage 2: Cloud Contract Actuary (`ONLY_IN_CLOUD` Gemini Flash + Python `decimal.Decimal`).
-   * Supports 4-tier Terms acquisition: inline text, cross-origin HTML `inlineData`, scrubbed PDF `inlineData`, and `urlContext`.
+   * Strictly sends ONLY PII-scrubbed, `assertZeroPiiEgress`-verified plain text (+ scrubbed `urlContext`).
+   * Zero raw PDF or HTML binary `inlineData` ever leaves the device.
    */
   public async runCloudContractActuary(params: {
     offer: OfferPricingContext;
     rawTermsText: string;
     externalTermsUrl?: string | null;
     pdfBase64NoPrefix?: string | null;
-    htmlBase64NoPrefix?: string | null;
+    unassumedOffer?: boolean;
     forceFreshCloud?: boolean;
   }): Promise<CloudContractActuaryReport> {
     const {
@@ -518,34 +483,37 @@ export class ClearSightHybridClient {
       rawTermsText,
       externalTermsUrl,
       pdfBase64NoPrefix,
-      htmlBase64NoPrefix,
+      unassumedOffer,
       forceFreshCloud,
     } = params;
 
     const scrubbedText = scrubPersonalIdentifiers(rawTermsText);
     let combinedScrubbedTerms = scrubbedText.sanitizedText;
     const allRedactedSpans = [...scrubbedText.redactedSpans];
-    let safePdfInlineBase64: string | null = null;
+
+    // Scrub query/fragment PII out of external URLs before including in urlContext prompt!
+    let safeExternalUrl: string | null = null;
+    if (externalTermsUrl) {
+      const urlScrub = scrubPersonalIdentifiers(externalTermsUrl);
+      allRedactedSpans.push(...urlScrub.redactedSpans);
+      safeExternalUrl = urlScrub.sanitizedText;
+    }
 
     if (pdfBase64NoPrefix) {
       const pdfAudit = inspectAndScrubPdfPayload(pdfBase64NoPrefix);
       allRedactedSpans.push(...pdfAudit.redactedSpans);
-      if (pdfAudit.allowRawPdfInlineData) {
-        safePdfInlineBase64 = pdfBase64NoPrefix;
-      } else {
-        combinedScrubbedTerms = `${combinedScrubbedTerms}\n${pdfAudit.scrubbedExtractedText}`.trim();
-      }
+      combinedScrubbedTerms = `${combinedScrubbedTerms}\n${pdfAudit.scrubbedExtractedText}`.trim();
     }
 
-    const fullBinaryDigest = pdfBase64NoPrefix
-      ? await sha256Hex(`pdf:${pdfBase64NoPrefix}`)
-      : htmlBase64NoPrefix
-        ? await sha256Hex(`html:${htmlBase64NoPrefix}`)
-        : '';
+    assertZeroPiiEgress(combinedScrubbedTerms, allRedactedSpans);
+    if (safeExternalUrl) {
+      assertZeroPiiEgress(safeExternalUrl, allRedactedSpans);
+    }
 
-    const keyBasis = fullBinaryDigest
-      ? `${fullBinaryDigest}:${combinedScrubbedTerms}`
-      : combinedScrubbedTerms || externalTermsUrl || 'empty';
+    const pdfDigest = pdfBase64NoPrefix ? await sha256Hex(`pdf-scrubbed:${combinedScrubbedTerms}`) : '';
+    const keyBasis = pdfDigest
+      ? `${pdfDigest}:${combinedScrubbedTerms}`
+      : combinedScrubbedTerms || safeExternalUrl || 'empty';
     const cacheKey = await computeCompositeActuaryKey(keyBasis, offer);
 
     if (!forceFreshCloud) {
@@ -557,31 +525,14 @@ export class ClearSightHybridClient {
       throw new Error('Firebase AI Logic is not configured; check VITE_FIREBASE_* keys.');
     }
 
-    const promptText = buildCloudActuaryPrompt(offer, combinedScrubbedTerms, externalTermsUrl);
+    const promptText = buildCloudActuaryPrompt(offer, combinedScrubbedTerms, safeExternalUrl, {
+      unassumedOffer,
+    });
     assertZeroPiiEgress(promptText, allRedactedSpans);
 
-    const tools = externalTermsUrl
+    const tools = safeExternalUrl
       ? [{ urlContext: {} }, { codeExecution: {} }]
       : [{ codeExecution: {} }];
-
-    const requestParts: Array<string | Part> = [promptText];
-    if (safePdfInlineBase64) {
-      requestParts.push({
-        type: 'inlineData',
-        inlineData: {
-          mimeType: 'application/pdf',
-          data: safePdfInlineBase64,
-        },
-      });
-    } else if (htmlBase64NoPrefix) {
-      requestParts.push({
-        type: 'inlineData',
-        inlineData: {
-          mimeType: 'text/html',
-          data: htmlBase64NoPrefix,
-        },
-      });
-    }
 
     const { primary, fallback } = this.modelResolver();
 
@@ -594,7 +545,7 @@ export class ClearSightHybridClient {
           tools,
         },
       });
-      const result = await model.generateContent(requestParts);
+      const result = await model.generateContent([promptText]);
       const latencyMs = Math.max(1, Math.round(performance.now() - t0));
       const rawParts = extractRawPartsFromResponse(result.response as object);
       const src =
@@ -622,7 +573,9 @@ export class ClearSightHybridClient {
       }
     }
 
-    void this.repository.saveVerifiedActuaryReport(verifiedReport);
+    if (!verifiedReport.noContractFound) {
+      void this.repository.saveVerifiedActuaryReport(verifiedReport);
+    }
     return verifiedReport;
   }
 }

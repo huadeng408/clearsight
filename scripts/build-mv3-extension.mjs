@@ -201,7 +201,7 @@ async function main() {
   const manifest = {
     manifest_version: 3,
     name: 'ClearSight — Hybrid AI Dark-Pattern & Contract Cliff X-Ray',
-    version: '1.0.0',
+    version: '1.0.1',
     description:
       'Unmasks deceptive subscription UI traps on-device via Gemini Nano and verifies fine-print billing cliffs via Cloud Python.',
     permissions: ['sidePanel', 'activeTab', 'scripting', 'storage'],

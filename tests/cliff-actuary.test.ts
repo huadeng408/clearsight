@@ -2,9 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ActuaryVerificationError,
+  buildCloudActuaryPrompt,
   computeCompositeActuaryKey,
+  createUnassumedOfferContext,
   parseVerifiedActuaryResponse,
 } from '../src/core/billingCliffEngine.ts';
+import { SPECIMENS } from '../src/core/specimens.ts';
 import type { OfferPricingContext } from '../src/core/types.ts';
 
 const BASE_OFFER: OfferPricingContext = {
@@ -30,7 +33,7 @@ test('Seam S4.1: Composite cache key isolates 1-seat personal offer from 5-seat 
   assert.equal(k1, k1Repeat);
 });
 
-test('Seam S4.2: Rejects LLM mental-math JSON when executableCode / OUTCOME_OK is absent or malformed', () => {
+test('Seam S4.2: Rejects LLM mental-math JSON or comment-only "# Decimal" spoofing', () => {
   assert.throws(
     () =>
       parseVerifiedActuaryResponse({
@@ -48,12 +51,22 @@ test('Seam S4.2: Rejects LLM mental-math JSON when executableCode / OUTCOME_OK i
     ActuaryVerificationError,
   );
 
+  // Rejects comment-only `# Decimal("1")` or unused import without `Decimal(...)` arithmetic
   assert.throws(
     () =>
       parseVerifiedActuaryResponse({
         parts: [
-          { executableCode: { code: 'print(1)' } },
-          { codeExecutionResult: { outcome: 'OUTCOME_OK', output: 'CLEARSIGHT_ACTUARY_JSON:{broken' } },
+          {
+            executableCode: {
+              code: '# Decimal("1") + Decimal("2")\nfrom decimal import Decimal\nprint("CLEARSIGHT_ACTUARY_JSON:{\\"safeCutoffDay\\":4,\\"ambushDay\\":5,\\"ambushLiabilityAmount\\":405.92}")',
+            },
+          },
+          {
+            codeExecutionResult: {
+              outcome: 'OUTCOME_OK',
+              output: 'CLEARSIGHT_ACTUARY_JSON:{"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":405.92}',
+            },
+          },
         ],
         cacheKey: 'a'.repeat(64),
         offer: BASE_OFFER,
@@ -65,22 +78,32 @@ test('Seam S4.2: Rejects LLM mental-math JSON when executableCode / OUTCOME_OK i
   );
 });
 
-test('Seam S4.3: Reverse-scans multi-attempt codeExecution parts and extracts the final OUTCOME_OK result', () => {
+test('Seam S4.3: Consolidates multi-cell Python execution and skips failed cells even when thought parts interleave', () => {
   const report = parseVerifiedActuaryResponse({
     parts: [
-      { executableCode: { code: 'print(1/0)' } },
+      { executableCode: { code: 'bad_val = 1 / 0' } },
+      { text: 'Thinking about failure...', thought: true },
       { codeExecutionResult: { outcome: 'OUTCOME_FAILED', output: 'ZeroDivisionError' } },
-      { text: 'Let me fix the script using decimal.Decimal.' },
       {
         executableCode: {
-          code: 'from decimal import Decimal\nprint("CLEARSIGHT_ACTUARY_JSON:...")',
+          code: [
+            'from decimal import Decimal, ROUND_HALF_UP',
+            'intro, base, addon = Decimal("0.99"), Decimal("59.99"), Decimal("14.99")',
+            'L_m = lambda m: (intro + m * (base + addon) + Decimal("0.50") * (12 - m) * base).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)',
+          ].join('\n'),
+        },
+      },
+      { codeExecutionResult: { outcome: 'OUTCOME_OK', output: '' } },
+      {
+        executableCode: {
+          code: 'import json\nprint("CLEARSIGHT_ACTUARY_JSON:...")',
         },
       },
       {
         codeExecutionResult: {
           outcome: 'OUTCOME_OK',
           output:
-            'CLEARSIGHT_ACTUARY_JSON:{"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":405.92,"annualMaxExposure":900.75,"postWindowSteps":[{"month":2,"totalLiability":450.90},{"month":6,"totalLiability":630.82},{"month":12,"totalLiability":900.75}],"lockTriggerRuleTag":"§9.2 10-Day Lock","clauseRefTag":"§9.2 & §14.3","smokingGunQuote":"10-day notice required before Day 14; 50% fee applies thereafter."}\n',
+            'CLEARSIGHT_ACTUARY_JSON:{"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":405.92,"annualMaxExposure":900.75,"postWindowSteps":[{"month":2,"totalLiability":450.90},{"month":6,"totalLiability":630.84},{"month":12,"totalLiability":900.75}],"lockTriggerRuleTag":"§9.2 10-Day Lock","clauseRefTag":"§9.2 & §14.3","smokingGunQuote":"10-day notice required before Day 14; 50% fee applies thereafter."}\n',
         },
       },
     ],
@@ -94,16 +117,21 @@ test('Seam S4.3: Reverse-scans multi-attempt codeExecution parts and extracts th
   assert.equal(report.safeCutoffDay, 4);
   assert.equal(report.ambushDay, 5);
   assert.equal(report.ambushLiabilityAmount, 405.92);
+  assert.equal(report.annualMaxExposure, 900.75);
+  assert.equal(report.postWindowSteps[1].totalLiability, 630.84);
   assert.equal(report.jumpRatio, 410);
-  assert.ok(report.executedPythonScript.includes('Decimal'));
-  assert.ok(report.postWindowSteps[0].totalLiability <= report.postWindowSteps[1].totalLiability);
-  assert.ok(report.postWindowSteps[1].totalLiability <= report.postWindowSteps[2].totalLiability);
+  assert.ok(report.executedPythonScript.includes('from decimal import Decimal'));
+  assert.ok(!report.executedPythonScript.includes('bad_val'));
 });
 
 test('Seam S4.4: Uses max(0.01, introPrice) denominator on $0 free-trial offers per SPEC §2.3', () => {
   const report = parseVerifiedActuaryResponse({
     parts: [
-      { executableCode: { code: 'from decimal import Decimal' } },
+      {
+        executableCode: {
+          code: 'from decimal import Decimal\ntotal = Decimal("3") * Decimal("29.00") * Decimal("12") + Decimal("39.00")',
+        },
+      },
       {
         codeExecutionResult: {
           outcome: 'OUTCOME_OK',
@@ -119,4 +147,54 @@ test('Seam S4.4: Uses max(0.01, introPrice) denominator on $0 free-trial offers 
     inferenceSource: 'in_cloud',
   });
   assert.equal(report.jumpRatio, 108300);
+});
+
+test('Seam S4.5: All built-in SPECIMENS match exact SHA-256 composite keys, ambushDay == safeCutoffDay + 1, and non-impersonating specimen_baseline tags', async () => {
+  for (const [id, spec] of Object.entries(SPECIMENS)) {
+    const expectedKey = await computeCompositeActuaryKey(spec.fullTermsText, spec.offerContext);
+    assert.equal(
+      spec.seedActuary.cacheKey,
+      expectedKey,
+      `Specimen ${id} cacheKey mismatch vs computeCompositeActuaryKey`,
+    );
+    assert.equal(
+      spec.seedActuary.ambushDay,
+      spec.seedActuary.safeCutoffDay + 1,
+      `Specimen ${id} violated ambushDay === safeCutoffDay + 1`,
+    );
+    assert.equal(spec.seedShield.meta.inferenceSource, 'specimen_baseline');
+    assert.equal(spec.seedActuary.meta.inferenceSource, 'specimen_baseline');
+    assert.equal(spec.seedShield.meta.latencyMs, 0);
+    assert.equal(spec.seedActuary.meta.latencyMs, 0);
+  }
+});
+
+test('Seam S4.6: External URL / custom document prompt injects zero specimen prices and parses noContractFound cleanly', () => {
+  const unassumed = createUnassumedOfferContext();
+  const prompt = buildCloudActuaryPrompt(unassumed, '', 'https://example.com', {
+    unassumedOffer: true,
+  });
+  assert.ok(!prompt.includes('0.99'));
+  assert.ok(!prompt.includes('59.99'));
+  assert.ok(!prompt.includes('14.99'));
+  assert.ok(prompt.includes('https://example.com'));
+
+  const cleanReport = parseVerifiedActuaryResponse({
+    parts: [
+      { executableCode: { code: 'import json\nprint("CLEARSIGHT_ACTUARY_JSON:{\\"noContractFound\\":true}")' } },
+      {
+        codeExecutionResult: {
+          outcome: 'OUTCOME_OK',
+          output: 'CLEARSIGHT_ACTUARY_JSON:{"noContractFound":true}\n',
+        },
+      },
+    ],
+    cacheKey: 'd'.repeat(64),
+    offer: unassumed,
+    latencyMs: 1400,
+    modelUsed: 'gemini-3.5-flash-lite',
+    inferenceSource: 'in_cloud',
+  });
+  assert.equal(cleanReport.noContractFound, true);
+  assert.equal(cleanReport.ambushLiabilityAmount, 0);
 });

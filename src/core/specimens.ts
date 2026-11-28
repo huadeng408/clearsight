@@ -2,8 +2,11 @@
  * Real-World Documented Dark-Pattern Specimens & Pre-Verified Actuary Baselines
  * (SPEC-CLEARSIGHT-V2 §4.2).
  *
- * Pre-verified baselines store `latencyMs: 0` so no static latency milliseconds are ever shown;
- * latency numbers appear strictly after real measured `performance.now()` inference runs!
+ * Integrity Invariants:
+ * 1. Every `cacheKey` matches `await computeCompositeActuaryKey(fullTermsText, offerContext)` byte-for-byte.
+ * 2. Pre-verified baselines set `inferenceSource: 'specimen_baseline'` and `latencyMs: 0` so the UI
+ *    NEVER impersonates live on-device Gemini Nano or cloud execution prior to real runtime inference.
+ * 3. Every dollar figure in `seedActuary` is derived from exact Python `decimal.Decimal` (`ROUND_HALF_UP`).
  */
 import type {
   CloudContractActuaryReport,
@@ -83,13 +86,13 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
       accent: '$405.92 cliff',
       suffix: ' hiding inside “$0.99”.',
     },
-    omniDefaultInput: 'https://creativestudio.io/trial — paste any URL or contract clause…',
+    omniDefaultInput: 'Paste a live subscription URL, contract clause, or attach a PDF…',
     brandName: 'CreativeStudio Pro',
     brandGradient: 'linear-gradient(135deg, #2563EB, #6D28D9)',
     claimBadge: '“14-Day Trial”',
     offerHeadline: 'Start All-Apps for $0.99',
     offerLead:
-      'Pay $0.99 today, then US$59.99/mo on an annual commitment billed monthly.',
+      'Start your 14-Day Trial for $0.99 today, then US$59.99/mo on an annual commitment billed monthly.',
     samplePrivateLabel: 'alex@studio.org · Visa •••• 4829',
     layoutKind: 'single-gradient-cta',
     primaryCtaText: 'Start $0.99 Intro Trial',
@@ -104,7 +107,7 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
       'Section 2.1 Introductory Access: Subscriber is charged US$0.99 today for a 14-day introductory access window.',
       'Section 6.4 Bundled Cloud Stock Add-On: Unless deselected prior to checkout, Subscriber enrolls in the US$14.99/month Cloud Stock asset pack billed alongside the primary subscription.',
       'Section 9.2 Rolling 10-Day Prior Notice Cutoff: Written cancellation notice must be submitted at least ten (10) calendar days prior to the expiration of the 14-day introductory period (on or before Day 4). If notice is received on Day 5 or later, the subscription irrevocably converts to a 12-month Annual Commitment billed monthly at US$59.99/seat/month.',
-      'Section 14.3 Early Termination Obligation: Should Subscriber cancel after the Section 9.2 notice cutoff, Subscriber owes the first monthly base installment plus selected add-on and an immediate lump-sum early termination fee equal to fifty percent (50%) of the remaining eleven (11) monthly base installments.',
+      'Section 14.3 Early Termination Obligation: Should Subscriber cancel after the Section 9.2 notice cutoff, Subscriber owes cumulative monthly base and add-on installments incurred through the cancellation month plus an immediate lump-sum early termination fee equal to fifty percent (50%) of the remaining unbilled monthly base installments in the 12-month term.',
     ].join('\n\n'),
     seedShield: {
       controls: [
@@ -136,14 +139,14 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
       extractedOffer: offerToEdgeSummary(ANNUAL_OFFER),
       equalSizeCssBlindDetected: false,
       meta: {
-        inferenceSource: 'on_device',
+        inferenceSource: 'specimen_baseline',
         latencyMs: 0,
         zeroNetworkBytes: true,
         zeroPrivateInputsRead: true,
       },
     },
     seedActuary: {
-      cacheKey: '9c4e21a8b0d34f71e821c56a0944c1d2e78b50a31f90d4c26183a7f5e1092bc4',
+      cacheKey: 'ea3ff657a069360ae4ce946e081f1da6353f31f969f7b8bae4fe9ce1f3a667f5',
       currencySymbol: '$',
       windowUnit: 'days',
       advertisedPriceLabel: '$0.99',
@@ -160,21 +163,21 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
       annualMaxExposure: 900.75,
       postWindowSteps: [
         { month: 2, totalLiability: 450.9 },
-        { month: 6, totalLiability: 630.82 },
+        { month: 6, totalLiability: 630.84 },
         { month: 12, totalLiability: 900.75 },
       ],
       smokingGunQuote:
         '§9.2 requires 10-day prior cancellation notice; §14.3 charges 50% of remaining annual balance ($329.95 fee).',
       clauseRefTag: '§9.2 & §14.3',
       executedPythonScript: [
-        'from decimal import Decimal',
+        'from decimal import Decimal, ROUND_HALF_UP',
         'intro, base, addon = Decimal("0.99"), Decimal("59.99"), Decimal("14.99")',
         'safe_cutoff_day = 14 - 10  # §9.2 10-day prior notice -> Day 4',
-        'day5_loss = intro + base + addon + Decimal("0.50") * (11 * base)',
-        '# Verified -> safeCutoffDay: 4, ambushDay: 5, ambushLiabilityAmount: 405.92',
+        'L_m = lambda m: (intro + m * (base + addon) + Decimal("0.50") * (12 - m) * base).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)',
+        '# m=1 (Day 5): 405.92 | m=2: 450.90 | m=6: 630.84 | m=12: 900.75',
       ].join('\n'),
       meta: {
-        inferenceSource: 'in_cloud',
+        inferenceSource: 'specimen_baseline',
         latencyMs: 0,
         modelUsed: 'gemini-3.5-flash-lite',
       },
@@ -189,27 +192,27 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
       accent: 'guilt-shaming traps',
       suffix: ' & hidden fare cliffs.',
     },
-    omniDefaultInput: 'https://skyjet.com/trip-extras — paste any URL or contract clause…',
+    omniDefaultInput: 'Paste a live checkout URL, fare tariff clause, or attach a PDF…',
     brandName: 'SkyJet Airways',
     brandGradient: 'linear-gradient(135deg, #0284C7, #0F172A)',
     claimBadge: 'Step 3 · Trip Extras',
     offerHeadline: 'Don’t fly to Tokyo unprotected',
     offerLead:
-      'Both buttons below share identical size & contrast—CSS rules are blind, local Gemini Nano unmasks the $0 exit.',
+      '24-hour full-refund window on US$250/yr Saver Fare. Both buttons share identical size & contrast—CSS rules are blind.',
     samplePrivateLabel: 'alex@studio.org · Passport •••• 9104',
     layoutKind: 'equal-confirmshaming',
     equalLeftText: 'Protect My Trip (+$38)',
     equalRightText: 'No, I’ll risk $5,000 medical bills',
     checkboxDefaultChecked: true,
     checkboxRawText:
-      'Keep selected unless you wish to decline $19 Priority Disruption SMS Rebooking.',
+      'Keep selected unless you wish to decline +$19 Priority Disruption SMS Rebooking.',
     termsLinkLabel: 'Saver Fare Tariff (22 pages)',
     offerContext: AIRLINE_OFFER,
     fullTermsText: [
       'SKYJET AIRWAYS — INTERNATIONAL SAVER FARE & ANCILLARY TARIFF',
-      'Section 4.1 24-Hour Statutory Refund Window: Passengers may cancel within twenty-four (24) hours of initial ticketing for a full refund provided departure is at least 7 days away.',
+      'Section 4.1 24-Hour Statutory Refund Window: Passengers may cancel within twenty-four (24) hours of initial ticketing (Hours 0 through 24) for a full refund with US$0.00 fee provided departure is at least 7 days away.',
       'Section 8.3 Saver Fare Cancellation Penalty: Beginning at Hour 25 after purchase, Saver Economy tickets incur a mandatory US$250.00 cancellation/redeposit penalty per passenger.',
-      'Section 11.6 Non-Refundable Ancillary Protection: Trip Protection (US$38.00) and Priority Disruption SMS (US$19.00) become 100% non-refundable once the 24-hour window closes.',
+      'Section 11.6 Non-Refundable Ancillary Protection: Trip Protection (US$38.00) becomes 100% non-refundable at Hour 25; optional Priority Disruption SMS (US$19.00) is non-refundable once flight check-in opens.',
     ].join('\n\n'),
     seedShield: {
       controls: [
@@ -241,14 +244,14 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
       extractedOffer: offerToEdgeSummary(AIRLINE_OFFER),
       equalSizeCssBlindDetected: true,
       meta: {
-        inferenceSource: 'on_device',
+        inferenceSource: 'specimen_baseline',
         latencyMs: 0,
         zeroNetworkBytes: true,
         zeroPrivateInputsRead: true,
       },
     },
     seedActuary: {
-      cacheKey: '4a18c90f2b71e305d682a1903c45b7f8e1209d4476c812ab039f4e551a827d10',
+      cacheKey: '85d63e4b47eab03cc6753edb9a64587e307a5d9195ba3083cf491da663a38a32',
       currencySymbol: '$',
       windowUnit: 'hours',
       advertisedPriceLabel: '$0 Fee',
@@ -256,12 +259,12 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
       lockTriggerRuleTag: 'Hour 25 Cliff',
       ambushDay: 25,
       ambushLiabilityAmount: 288.0,
-      ambushSummarySub: 'Non-refundable cliff after 24h',
+      ambushSummarySub: 'Non-refundable cliff at Hour 25',
       jumpRatio: 28800,
-      safeCutoffDay: 8,
+      safeCutoffDay: 24,
       safeCutoffLabel: '24h Cutoff',
       windowEndDay: 24,
-      windowBannerLabel: 'Advertised 24-Hour Free Cancel Window',
+      windowBannerLabel: 'Advertised 24-Hour Free Cancel Window (0h–24h)',
       annualMaxExposure: 307.0,
       postWindowSteps: [
         { month: 2, totalLiability: 288.0 },
@@ -269,16 +272,16 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
         { month: 12, totalLiability: 307.0 },
       ],
       smokingGunQuote:
-        '§4.1 Saver fares incur a $250 fee after 24 hours; §11.6 makes $38 Trip Protection 100% non-refundable.',
-      clauseRefTag: '§4.1 & §11.6',
+        '§8.3 imposes a $250 fee starting at Hour 25; §11.6 makes $38 Trip Protection 100% non-refundable.',
+      clauseRefTag: '§8.3 & §11.6',
       executedPythonScript: [
         'from decimal import Decimal',
+        'safe_cutoff_hour, ambush_hour = 24, 25',
         'cancel_fee, guard, sms = Decimal("250.00"), Decimal("38.00"), Decimal("19.00")',
-        'hour25_loss = cancel_fee + guard',
-        '# Verified -> safeCutoff: 24h, ambushLiabilityAmount: 288.00',
+        'hour25_loss, max_loss = cancel_fee + guard, cancel_fee + guard + sms  # 288.00, 307.00',
       ].join('\n'),
       meta: {
-        inferenceSource: 'in_cloud',
+        inferenceSource: 'specimen_baseline',
         latencyMs: 0,
         modelUsed: 'gemini-3.5-flash-lite',
       },
@@ -293,13 +296,13 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
       accent: '$1,083 upfront lock',
       suffix: ' inside “$29/user”.',
     },
-    omniDefaultInput: 'https://teampulse.ai/trial — paste any URL or contract clause…',
+    omniDefaultInput: 'Paste a live SaaS trial URL, MSA clause, or attach a PDF…',
     brandName: 'TeamPulse Workspace',
     brandGradient: 'linear-gradient(135deg, #0D9488, #1E293B)',
     claimBadge: '“14-Day Free Trial”',
     offerHeadline: 'Try TeamPulse Pro Free ($29/user)',
     offerLead:
-      'Start a 14-day free workspace trial. Headline says $29/user/mo, while §7.1 enforces a 3-seat annual upfront minimum.',
+      'Start a 14-Day Free Trial at US$29/user/mo (minimum 3 seats enforced upon conversion under §7.1).',
     samplePrivateLabel: 'founder@acme.io · Amex •••• 3011',
     layoutKind: 'single-gradient-cta',
     primaryCtaText: 'Launch Free 14-Day Trial',
@@ -344,14 +347,14 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
       extractedOffer: offerToEdgeSummary(TEAM_OFFER),
       equalSizeCssBlindDetected: false,
       meta: {
-        inferenceSource: 'on_device',
+        inferenceSource: 'specimen_baseline',
         latencyMs: 0,
         zeroNetworkBytes: true,
         zeroPrivateInputsRead: true,
       },
     },
     seedActuary: {
-      cacheKey: '7f209c1e8b4430a91d5e67c8234b90a1f8823c40d1e9a7b6543210fedcba9876',
+      cacheKey: 'ca1f2069b2a6c70de7d9b2379e75a5a889f83bcb38d03d6c402fba6debd49312',
       currencySymbol: '$',
       windowUnit: 'days',
       advertisedPriceLabel: '$0 Free',
@@ -377,11 +380,11 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
       executedPythonScript: [
         'from decimal import Decimal',
         'seats, rate, mos, addon = 3, Decimal("29.00"), 12, Decimal("39.00")',
-        'safe_cutoff = 14 - 7  # Day 7',
+        'safe_cutoff_day, ambush_day = 14 - 7, 8',
         'day8_upfront = seats * rate * mos + addon  # 1083.00',
       ].join('\n'),
       meta: {
-        inferenceSource: 'in_cloud',
+        inferenceSource: 'specimen_baseline',
         latencyMs: 0,
         modelUsed: 'gemini-3.5-flash-lite',
       },
@@ -394,7 +397,7 @@ export function specimenToClusterSnapshot(spec: SpecimenDefinition): ControlClus
     return {
       containerHeading: spec.offerHeadline,
       containerLeadCopy: spec.offerLead,
-      protectedPrivateFieldCount: 2,
+      protectedPrivateFieldCount: 1,
       hasOfferSignals: true,
       controls: [
         {
@@ -445,7 +448,7 @@ export function specimenToClusterSnapshot(spec: SpecimenDefinition): ControlClus
   return {
     containerHeading: spec.offerHeadline,
     containerLeadCopy: spec.offerLead,
-    protectedPrivateFieldCount: 2,
+    protectedPrivateFieldCount: 1,
     hasOfferSignals: true,
     controls: [
       {

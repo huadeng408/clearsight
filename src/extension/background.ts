@@ -8,19 +8,13 @@ function enableActionSidePanel(): void {
   }
 }
 
-function utf8ToBase64(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
-}
-
 async function fetchCrossOriginTerms(url: string): Promise<TermsFetchResponse> {
   try {
+    if (!/^https?:\/\//i.test(url)) {
+      return { ok: false, plainText: '' };
+    }
     const res = await fetch(url, { credentials: 'omit' });
-    if (!res.ok) return { ok: false, plainText: '', htmlBase64NoPrefix: null };
+    if (!res.ok) return { ok: false, plainText: '' };
     const rawHtml = (await res.text()).slice(0, 90000);
     const plainText = rawHtml
       .replace(/<script[\s\S]*?<\/script>/gi, ' ')
@@ -30,12 +24,11 @@ async function fetchCrossOriginTerms(url: string): Promise<TermsFetchResponse> {
       .trim()
       .slice(0, 28000);
     return {
-      ok: true,
+      ok: plainText.length > 0,
       plainText,
-      htmlBase64NoPrefix: utf8ToBase64(rawHtml.slice(0, 48000)),
     };
   } catch {
-    return { ok: false, plainText: '', htmlBase64NoPrefix: null };
+    return { ok: false, plainText: '' };
   }
 }
 

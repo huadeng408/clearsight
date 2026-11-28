@@ -7,6 +7,7 @@ import type {
   OfferPricingContext,
   PostWindowStep,
   VerifiedInferenceSource,
+  WindowUnit,
 } from './types.ts';
 
 export class ActuaryVerificationError extends Error {
@@ -14,6 +15,20 @@ export class ActuaryVerificationError extends Error {
     super(message);
     this.name = 'ActuaryVerificationError';
   }
+}
+
+export function createUnassumedOfferContext(): OfferPricingContext {
+  return {
+    currency: 'USD',
+    currencySymbol: '$',
+    introPrice: 0,
+    trialDuration: 0,
+    windowUnit: 'days',
+    recurringPrice: 0,
+    billingPeriod: 'month',
+    precheckedAddonPrice: 0,
+    seats: 1,
+  };
 }
 
 export function canonicalJson(value: unknown): string {
@@ -63,22 +78,37 @@ export function buildCloudActuaryPrompt(
   offer: OfferPricingContext,
   sanitizedTermsText: string,
   externalTermsUrl?: string | null,
+  options?: { unassumedOffer?: boolean },
 ): string {
-  const offerJson = canonicalJson(offer);
+  const unassumed = Boolean(options?.unassumedOffer);
   const urlLine = externalTermsUrl
     ? `\nPublic Terms URL to inspect with urlContext: ${externalTermsUrl}\n`
     : '';
+  const offerInstruction = unassumed
+    ? [
+        'OfferPricingContext is UNASSUMED (external URL or custom document).',
+        'First check whether the target URL / Public Terms actually contains a paid subscription, tariff, or recurring billing agreement with explicit monetary charges.',
+        'If NO paid subscription or cancellation penalty terms exist in the source, run ONE Python script that prints ONLY:',
+        '`CLEARSIGHT_ACTUARY_JSON:{"noContractFound":true}` and stop (NEVER invent or assume prices).',
+        'Otherwise, extract `introPrice`, `trialDuration`, `windowUnit` ("days" or "hours"), `recurringPrice`, `precheckedAddonPrice`, `seats`, and `currencySymbol` strictly from the source text.',
+      ].join('\n')
+    : `OfferPricingContext (verified public checkout offer):\n${canonicalJson(offer)}`;
+
   return [
     'You are ClearSight Cloud Contract Actuary.',
-    'Given OfferPricingContext and Public Subscription Terms, write and execute ONE concise Python script (<=14 lines, minimal comments, using `decimal.Decimal`, NEVER mental math).',
-    'In Python:',
-    '1. Determine `safeCutoffDay`: during `0 <= d <= safeCutoffDay`, cancelling owes ONLY `L(d) = Decimal(str(introPrice))` (for example, 14-day trial minus 10-day prior written notice -> `safeCutoffDay = 4`).',
-    '2. Starting at `ambushDay = safeCutoffDay + 1`, cancelling owes `L(ambushDay) = introPrice + seats_eff * recurringPrice + precheckedAddonPrice + early_termination_fee_on_remaining_months`. Evaluate `L(d)` across `d` in `range(0, 366)` up to `annualMaxExposure = max(L(d))`, with `jumpRatio = float(L(ambushDay) / max(Decimal("0.01"), Decimal(str(introPrice))))`.',
-    '3. Sample `postWindowSteps` at months `[2, 6, 12]` ensuring non-decreasing monotonic liability.',
-    '4. Print `"CLEARSIGHT_ACTUARY_JSON:" + json.dumps(payload)` on a single line with exact keys:',
-    '   safeCutoffDay (int), ambushDay (int), ambushLiabilityAmount (float), jumpRatio (float), annualMaxExposure (float), postWindowSteps ([{"month":int,"totalLiability":float}]), lockTriggerRuleTag (str <=18 chars), clauseRefTag (str <=18 chars), smokingGunQuote (str <=24 words).',
+    'Write and execute ONE single self-contained Python script (do NOT split into multiple code blocks) using `from decimal import Decimal, ROUND_HALF_UP` and `import json` (NEVER mental math).',
+    'In that single Python script:',
+    '1. Determine `safeCutoffDay` (or cutoff hour when `windowUnit == "hours"`): for `0 <= d <= safeCutoffDay`, cancelling owes ONLY `L(d) = Decimal(str(introPrice))` (e.g., 14-day trial minus 10-day prior written notice -> `safeCutoffDay = 4`; 24-hour full refund window -> `safeCutoffDay = 24`).',
+    '2. Set `ambushDay = safeCutoffDay + 1`. Model cumulative non-refundable liability `L_month(m)` for elapsed commitment billing periods `m` in `1..12` after cutoff lock:',
+    '   - For monthly-billed annual commitments with early-termination fee rate `r` (e.g. `Decimal("0.50")` on remaining `12 - m` base installments):',
+    '     `L_month(m) = (Decimal(str(introPrice)) + m * (seats * Decimal(str(recurringPrice)) + Decimal(str(precheckedAddonPrice))) + r * (12 - m) * seats * Decimal(str(recurringPrice))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)`',
+    '   - For 100% upfront annual prepayments or one-time fare penalties: evaluate exact non-refundable total owed at `m = 1, 2, 6, 12`.',
+    '   - `ambushLiabilityAmount = float(L_month(1))`, `postWindowSteps = [{"month": m, "totalLiability": float(L_month(m))} for m in (2, 6, 12)]`, and `annualMaxExposure = float(max(L_month(m) for m in range(1, 13)))`.',
+    '   - `jumpRatio = round(float(Decimal(str(ambushLiabilityAmount)) / max(Decimal("0.01"), Decimal(str(introPrice)))))`.',
+    '3. Print `"CLEARSIGHT_ACTUARY_JSON:" + json.dumps(payload)` on a single stdout line with exact keys:',
+    '   safeCutoffDay (int), ambushDay (int), ambushLiabilityAmount (float), jumpRatio (int), annualMaxExposure (float), postWindowSteps (list), lockTriggerRuleTag (str <=18 chars), clauseRefTag (str <=14 chars), smokingGunQuote (str <=22 words), plus optional currencySymbol, introPrice, trialDuration, windowUnit when OfferPricingContext was unassumed.',
     urlLine,
-    `OfferPricingContext:\n${offerJson}`,
+    offerInstruction,
     '',
     `Public Terms:\n${sanitizedTermsText.slice(0, 32000)}`,
   ].join('\n');
@@ -105,8 +135,17 @@ function requireFiniteNonNegative(val: unknown, fieldName: string): number {
   return num;
 }
 
+function hasGenuineDecimalComputation(pythonSource: string): boolean {
+  const uncommented = pythonSource
+    .split(/\r?\n/)
+    .map((line) => line.replace(/#.*$/, ''))
+    .join('\n');
+  return /\bDecimal\s*\(/.test(uncommented) && /[+*\/-]/.test(uncommented);
+}
+
 /**
- * Reverse-scans `candidates[0].content.parts` to enforce 100% genuine Python sandbox execution.
+ * Reverse-scans `candidates[0].content.parts` to enforce 100% genuine Python sandbox execution
+ * and consolidates all successful `executableCode` cells contributing to the verified stdout marker.
  */
 export function parseVerifiedActuaryResponse(params: {
   parts: RawCandidatePart[];
@@ -119,7 +158,7 @@ export function parseVerifiedActuaryResponse(params: {
   const { parts, cacheKey, offer, latencyMs, modelUsed, inferenceSource } = params;
 
   let matchedOutputJson: Record<string, unknown> | null = null;
-  let matchedPythonCode = '';
+  let verifiedResultIdx = -1;
 
   for (let i = parts.length - 1; i >= 0; i--) {
     const resPart = parts[i]?.codeExecutionResult;
@@ -133,29 +172,105 @@ export function parseVerifiedActuaryResponse(params: {
         const parsed: unknown = JSON.parse(firstLine);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           matchedOutputJson = parsed as Record<string, unknown>;
+          verifiedResultIdx = i;
         }
       } catch {
         throw new ActuaryVerificationError('Malformed JSON emitted after CLEARSIGHT_ACTUARY_JSON marker.');
-      }
-
-      for (let j = i - 1; j >= 0; j--) {
-        if (parts[j]?.executableCode?.code) {
-          matchedPythonCode = String(parts[j].executableCode!.code).trim();
-          break;
-        }
       }
       break;
     }
   }
 
-  if (!matchedOutputJson || !matchedPythonCode) {
+  if (!matchedOutputJson || verifiedResultIdx < 0) {
     throw new ActuaryVerificationError(
       'Cloud response rejected: missing verified Python codeExecution (OUTCOME_OK + CLEARSIGHT_ACTUARY_JSON).',
     );
   }
 
-  const sym = offer.currencySymbol || '$';
-  const safeCutoffDay = Math.round(requireFiniteNonNegative(matchedOutputJson.safeCutoffDay ?? 0, 'safeCutoffDay'));
+  // Consolidate all successful executableCode cells up to verifiedResultIdx, scanning forward past
+  // any interleaved thought/text parts to check each cell's matching codeExecutionResult!
+  const codeCells: string[] = [];
+  for (let j = 0; j < verifiedResultIdx; j++) {
+    const code = parts[j]?.executableCode?.code?.trim();
+    if (!code) continue;
+    let pairedOutcome = 'OUTCOME_OK';
+    for (let k = j + 1; k <= verifiedResultIdx; k++) {
+      if (parts[k]?.executableCode?.code) break;
+      if (parts[k]?.codeExecutionResult) {
+        pairedOutcome = String(parts[k].codeExecutionResult?.outcome ?? 'OUTCOME_OK').toUpperCase();
+        break;
+      }
+    }
+    if (pairedOutcome.includes('FAILED') || pairedOutcome.includes('ERROR') || pairedOutcome.includes('DEADLINE')) {
+      continue;
+    }
+    codeCells.push(code);
+  }
+
+  const matchedPythonCode = codeCells.join('\n\n');
+  if (!matchedPythonCode) {
+    throw new ActuaryVerificationError(
+      'Cloud response rejected: missing executableCode block paired with OUTCOME_OK.',
+    );
+  }
+
+  if (matchedOutputJson.noContractFound === true) {
+    return {
+      cacheKey,
+      noContractFound: true,
+      currencySymbol: offer.currencySymbol || '$',
+      windowUnit: 'days',
+      advertisedPriceLabel: 'No Offer',
+      advertisedPromiseSub: 'No subscription contract detected',
+      lockTriggerRuleTag: 'No Cliff Found',
+      ambushDay: 0,
+      ambushLiabilityAmount: 0,
+      ambushSummarySub: 'Target source has no recurring contract lock',
+      jumpRatio: 0,
+      safeCutoffDay: 0,
+      safeCutoffLabel: 'N/A',
+      windowEndDay: 0,
+      windowBannerLabel: 'No Subscription Billing Terms Detected',
+      annualMaxExposure: 0,
+      postWindowSteps: [],
+      smokingGunQuote: 'Audited source contains no subscription renewal lock or early-termination penalty.',
+      clauseRefTag: 'Verified Clean',
+      executedPythonScript: matchedPythonCode,
+      meta: {
+        inferenceSource,
+        latencyMs,
+        modelUsed,
+      },
+    };
+  }
+
+  if (!hasGenuineDecimalComputation(matchedPythonCode)) {
+    throw new ActuaryVerificationError(
+      'Cloud response rejected: Python sandbox code must instantiate Decimal(...) and perform arithmetic.',
+    );
+  }
+
+  const sym =
+    typeof matchedOutputJson.currencySymbol === 'string' && matchedOutputJson.currencySymbol.trim()
+      ? matchedOutputJson.currencySymbol.trim().slice(0, 4)
+      : offer.currencySymbol || '$';
+
+  const effectiveIntroPrice =
+    typeof matchedOutputJson.introPrice === 'number' && Number.isFinite(matchedOutputJson.introPrice)
+      ? Math.max(0, matchedOutputJson.introPrice)
+      : offer.introPrice;
+
+  const effectiveWindowUnit: WindowUnit =
+    matchedOutputJson.windowUnit === 'hours' || offer.windowUnit === 'hours' ? 'hours' : 'days';
+
+  const effectiveDuration =
+    typeof matchedOutputJson.trialDuration === 'number' && matchedOutputJson.trialDuration > 0
+      ? Math.round(matchedOutputJson.trialDuration)
+      : Math.max(1, offer.trialDuration || 14);
+
+  const safeCutoffDay = Math.round(
+    requireFiniteNonNegative(matchedOutputJson.safeCutoffDay ?? 0, 'safeCutoffDay'),
+  );
   const ambushDay = Math.max(
     safeCutoffDay + 1,
     Math.round(requireFiniteNonNegative(matchedOutputJson.ambushDay ?? safeCutoffDay + 1, 'ambushDay')),
@@ -199,31 +314,30 @@ export function parseVerifiedActuaryResponse(params: {
   }
 
   // Exact SPEC-CLEARSIGHT-V2 §2.3 JumpRatio formula: L(d_ambush) / max(0.01, introPrice)
-  const denom = Math.max(0.01, offer.introPrice);
+  const denom = Math.max(0.01, effectiveIntroPrice);
   const jumpRatio = Math.round(ambushLiabilityAmount / denom);
 
-  const isHours = offer.windowUnit === 'hours';
-  const duration = Math.max(1, offer.trialDuration || 14);
+  const isHours = effectiveWindowUnit === 'hours';
   const advertisedPriceLabel =
-    offer.introPrice <= 0 ? `${sym}0 Fee` : `${sym}${offer.introPrice.toFixed(2)}`;
+    effectiveIntroPrice <= 0 ? `${sym}0 Fee` : `${sym}${effectiveIntroPrice.toFixed(2)}`;
   const advertisedPromiseSub = isHours
-    ? `First ${duration}h refund window`
-    : `“${duration}-Day Trial” promise`;
-  const safeCutoffLabel = isHours ? `${duration}h Cutoff` : `Day ${safeCutoffDay} Cutoff`;
+    ? `First ${effectiveDuration}h refund window`
+    : `“${effectiveDuration}-Day Trial” promise`;
+  const safeCutoffLabel = isHours ? `${safeCutoffDay}h Cutoff` : `Day ${safeCutoffDay} Cutoff`;
   const windowBannerLabel = isHours
-    ? `Advertised ${duration}-Hour Free Cancel Window`
-    : `Advertised “${duration}-Day Trial” Window (Days 0–${duration})`;
+    ? `Advertised ${effectiveDuration}-Hour Free Cancel Window`
+    : `Advertised “${effectiveDuration}-Day Trial” Window (Days 0–${effectiveDuration})`;
 
   const ambushSummarySub = isHours
-    ? `Non-refundable cliff after ${duration}h`
-    : offer.introPrice > 0
+    ? `Non-refundable cliff at Hour ${ambushDay}`
+    : effectiveIntroPrice > 0
       ? `Locked on Day ${ambushDay} (${jumpRatio}× jump)`
       : `Locked on Day ${ambushDay}`;
 
   return {
     cacheKey,
     currencySymbol: sym,
-    windowUnit: offer.windowUnit,
+    windowUnit: effectiveWindowUnit,
     advertisedPriceLabel,
     advertisedPromiseSub,
     lockTriggerRuleTag: String(matchedOutputJson.lockTriggerRuleTag || 'Notice Lock').slice(0, 22),
@@ -233,7 +347,7 @@ export function parseVerifiedActuaryResponse(params: {
     jumpRatio,
     safeCutoffDay,
     safeCutoffLabel,
-    windowEndDay: duration,
+    windowEndDay: effectiveDuration,
     windowBannerLabel,
     annualMaxExposure,
     postWindowSteps,
@@ -241,7 +355,7 @@ export function parseVerifiedActuaryResponse(params: {
       matchedOutputJson.smokingGunQuote ||
         'Early cancellation after the notice cutoff triggers immediate remaining-contract penalties.',
     ).slice(0, 190),
-    clauseRefTag: String(matchedOutputJson.clauseRefTag || '§9.2 & §14.3').slice(0, 24),
+    clauseRefTag: String(matchedOutputJson.clauseRefTag || '§9.2 & §14.3').slice(0, 18),
     executedPythonScript: matchedPythonCode,
     meta: {
       inferenceSource,

@@ -220,7 +220,12 @@ export function scanDecisionCluster(container: HTMLElement): ControlClusterSnaps
 
   const rawInteractive = Array.from(
     container.querySelectorAll<HTMLElement>('button, a[href], input[type="checkbox"], [role="button"]'),
-  ).filter((el) => !hasExcludedAncestor(el, container) && isElementVisible(el));
+  ).filter(
+    (el) =>
+      !hasExcludedAncestor(el, container) &&
+      !el.closest('[data-cs-ignore="true"]') &&
+      isElementVisible(el),
+  );
 
   let maxButtonArea = 1;
   const measuredRects = new Map<HTMLElement, DOMRect>();

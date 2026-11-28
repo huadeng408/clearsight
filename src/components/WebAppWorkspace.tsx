@@ -1,10 +1,14 @@
-import React, { useState } from 'react';
-import { ArrowRight, Eye, FileText, Lock, RefreshCw, Upload } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { ArrowRight, Check, Eye, FileText, Lock, RefreshCw, ShieldCheck, Upload, X } from 'lucide-react';
 import { SPECIMENS, specimenToClusterSnapshot, type SpecimenDefinition } from '../core/specimens.ts';
 import { webHybridClient } from '../core/firebaseWebRuntime.ts';
-import { extractOfferPricingFromCopy } from '../core/domClusterResolver.ts';
+import { extractOfferPricingFromCopy, scanDecisionCluster } from '../core/domClusterResolver.ts';
+import { createUnassumedOfferContext } from '../core/billingCliffEngine.ts';
+import { inspectAndScrubPdfPayload, scrubPersonalIdentifiers } from '../core/piiAirlockGuard.ts';
+import { formatStage1EnginePill, formatStage2EnginePill } from '../core/telemetryLabels.ts';
 import type {
   CloudContractActuaryReport,
+  ControlClusterSnapshot,
   EdgeShieldReport,
   HybridModePreference,
   OfferPricingContext,
@@ -18,16 +22,22 @@ export const WebAppWorkspace: React.FC = () => {
   const [modePref, setModePref] = useState<HybridModePreference>('prefer_on_device');
 
   const currentSpec = SPECIMENS[activeSpecimenId];
+  const stage1OfferRootRef = useRef<HTMLDivElement | null>(null);
 
   const [shieldReport, setShieldReport] = useState<EdgeShieldReport>(currentSpec.seedShield);
   const [actuaryReport, setActuaryReport] = useState<CloudContractActuaryReport>(currentSpec.seedActuary);
   const [activeTermsText, setActiveTermsText] = useState<string>(currentSpec.fullTermsText);
   const [activeOffer, setActiveOffer] = useState<OfferPricingContext>(currentSpec.offerContext);
 
+  const [isCustomAudit, setIsCustomAudit] = useState<boolean>(false);
+  const [customBannerTitle, setCustomBannerTitle] = useState<string | null>(null);
+  const [customSourceKind, setCustomSourceKind] = useState<'url' | 'pdf' | 'text'>('text');
+  const [customRedactionCount, setCustomRedactionCount] = useState<number>(0);
+  const [customAuditedUrl, setCustomAuditedUrl] = useState<string | null>(null);
+
   const [omniInput, setOmniInput] = useState<string>('');
   const [attachedPdfName, setAttachedPdfName] = useState<string | null>(null);
   const [attachedPdfBase64, setAttachedPdfBase64] = useState<string | null>(null);
-  const [customBannerTitle, setCustomBannerTitle] = useState<string | null>(null);
 
   const [addonChecked, setAddonChecked] = useState<boolean>(currentSpec.checkboxDefaultChecked);
   const [safeExitChosen, setSafeExitChosen] = useState<boolean>(false);
@@ -39,7 +49,10 @@ export const WebAppWorkspace: React.FC = () => {
   const selectSpecimen = (id: SpecimenDefinition['id']) => {
     const spec = SPECIMENS[id];
     setActiveSpecimenId(id);
+    setIsCustomAudit(false);
     setCustomBannerTitle(null);
+    setCustomAuditedUrl(null);
+    setCustomRedactionCount(0);
     setOmniInput('');
     setAttachedPdfName(null);
     setAttachedPdfBase64(null);
@@ -53,14 +66,61 @@ export const WebAppWorkspace: React.FC = () => {
     setXrayActive(true);
   };
 
+  /**
+   * Scans the REAL rendered Stage 1 checkout DOM container via `scanDecisionCluster`
+   * (synchronously sampling raw un-highlighted merchant CSS before restoring X-Ray rings).
+   */
+  const captureLiveStage1DomCluster = (offerOverride: OfferPricingContext): ControlClusterSnapshot => {
+    const root = stage1OfferRootRef.current;
+    if (root) {
+      const xrayClasses = ['xray-restored', 'xray-muted', 'xray-trap', 'xray-safe'];
+      const toggled: Array<{ el: HTMLElement; cls: string }> = [];
+      for (const cls of xrayClasses) {
+        root.querySelectorAll<HTMLElement>(`.${cls}`).forEach((el) => {
+          el.classList.remove(cls);
+          toggled.push({ el, cls });
+        });
+      }
+      try {
+        const liveDomCluster = scanDecisionCluster(root);
+        if (liveDomCluster.controls.length > 0) {
+          return {
+            ...liveDomCluster,
+            extractedOffer: offerOverride,
+          };
+        }
+      } finally {
+        for (const item of toggled) {
+          item.el.classList.add(item.cls);
+        }
+      }
+    }
+    const fallback = specimenToClusterSnapshot(currentSpec);
+    fallback.extractedOffer = offerOverride;
+    return fallback;
+  };
+
   const triggerLiveVerification = async (forceFreshCloud = false) => {
     setIsRunningLive(true);
     setLiveError(null);
     setXrayActive(true);
     try {
-      const cluster = specimenToClusterSnapshot(currentSpec);
-      cluster.extractedOffer = activeOffer;
+      if (isCustomAudit) {
+        if (modePref !== 'only_on_device') {
+          const liveActuary = await webHybridClient.runCloudContractActuary({
+            offer: activeOffer,
+            rawTermsText: customAuditedUrl ? '' : activeTermsText,
+            externalTermsUrl: customAuditedUrl,
+            pdfBase64NoPrefix: null, // Already decompressed & scrubbed into activeTermsText
+            unassumedOffer: activeOffer.recurringPrice <= 0,
+            forceFreshCloud,
+          });
+          setActuaryReport(liveActuary);
+        }
+        return;
+      }
 
+      const cluster = captureLiveStage1DomCluster(activeOffer);
       const [liveShield, liveActuary] = await Promise.all([
         webHybridClient.runEdgeUiShield(cluster, modePref),
         modePref === 'only_on_device'
@@ -68,14 +128,14 @@ export const WebAppWorkspace: React.FC = () => {
           : webHybridClient.runCloudContractActuary({
               offer: activeOffer,
               rawTermsText: activeTermsText,
-              pdfBase64NoPrefix: attachedPdfBase64,
+              unassumedOffer: false,
               forceFreshCloud,
             }),
       ]);
       setShieldReport(liveShield);
       setActuaryReport(liveActuary);
     } catch (err: unknown) {
-      setLiveError(String((err as Error)?.message ?? 'Live cloud verification failed.'));
+      setLiveError(String((err as Error)?.message ?? 'Live verification failed.'));
     } finally {
       setIsRunningLive(false);
     }
@@ -92,6 +152,12 @@ export const WebAppWorkspace: React.FC = () => {
       setAttachedPdfBase64(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
     };
     reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  const clearAttachedPdf = () => {
+    setAttachedPdfName(null);
+    setAttachedPdfBase64(null);
   };
 
   const handleOmniSubmit = async (e: React.FormEvent) => {
@@ -107,67 +173,113 @@ export const WebAppWorkspace: React.FC = () => {
     setXrayActive(true);
     try {
       const isUrl = /^https?:\/\/\S+$/i.test(trimmed);
-      const parsedOffer = isUrl
-        ? { ...currentSpec.offerContext }
-        : extractOfferPricingFromCopy(trimmed);
-      const offerToUse: OfferPricingContext =
-        parsedOffer.recurringPrice > 0 ? parsedOffer : { ...currentSpec.offerContext };
-
-      const syntheticCluster = specimenToClusterSnapshot(currentSpec);
-      if (!isUrl && trimmed) {
-        syntheticCluster.containerHeading = trimmed.slice(0, 64);
-        syntheticCluster.containerLeadCopy = trimmed.slice(0, 140);
+      // If user submits an external URL, discard any previously attached PDF so inputs never cross-contaminate!
+      const pdfB64ForRun = isUrl ? null : attachedPdfBase64;
+      const pdfNameForRun = isUrl ? null : attachedPdfName;
+      if (isUrl && attachedPdfBase64) {
+        clearAttachedPdf();
       }
-      syntheticCluster.extractedOffer = offerToUse;
 
-      const liveShield = await webHybridClient.runEdgeUiShield(syntheticCluster, modePref);
-      setShieldReport(liveShield);
+      // Inspect & scrub local text / PDF streams BEFORE touching any AI client (100% Fail-Closed!)
+      const textScrub = scrubPersonalIdentifiers(isUrl ? '' : trimmed);
+      let scrubbedCombinedTerms = textScrub.sanitizedText;
+      let totalRedactions = textScrub.redactionCount;
+
+      if (pdfB64ForRun) {
+        const pdfAudit = inspectAndScrubPdfPayload(pdfB64ForRun);
+        totalRedactions += pdfAudit.redactionCount;
+        scrubbedCombinedTerms = `${scrubbedCombinedTerms}\n${pdfAudit.scrubbedExtractedText}`.trim();
+      }
+
+      let safeUrl: string | null = null;
+      if (isUrl) {
+        const urlScrub = scrubPersonalIdentifiers(trimmed);
+        totalRedactions += urlScrub.redactionCount;
+        safeUrl = urlScrub.sanitizedText;
+      }
+
+      // Extract explicit prices ONLY from user-supplied text/PDF; NEVER inherit demo specimen prices!
+      const parsedFromCustom = !isUrl && scrubbedCombinedTerms
+        ? extractOfferPricingFromCopy(scrubbedCombinedTerms)
+        : null;
+      const hasExplicitOffer = Boolean(parsedFromCustom && parsedFromCustom.recurringPrice > 0);
+      const customOffer: OfferPricingContext = hasExplicitOffer
+        ? parsedFromCustom!
+        : createUnassumedOfferContext();
 
       if (modePref !== 'only_on_device') {
         const liveActuary = await webHybridClient.runCloudContractActuary({
-          offer: offerToUse,
-          rawTermsText: isUrl ? '' : trimmed,
-          externalTermsUrl: isUrl ? trimmed : null,
-          pdfBase64NoPrefix: attachedPdfBase64,
+          offer: customOffer,
+          rawTermsText: isUrl ? '' : scrubbedCombinedTerms,
+          externalTermsUrl: safeUrl,
+          pdfBase64NoPrefix: null, // Decompressed & scrubbed locally above; 0 binary bytes sent!
+          unassumedOffer: !hasExplicitOffer,
           forceFreshCloud: false,
         });
         setActuaryReport(liveActuary);
-        setActiveTermsText(
-          isUrl ? `Audited URL via Gemini urlContext: ${trimmed}` : trimmed || `Attached PDF: ${attachedPdfName}`,
-        );
       }
 
-      setCustomBannerTitle(
-        attachedPdfName ? `PDF Audit: ${attachedPdfName}` : isUrl ? trimmed : trimmed.slice(0, 52),
+      setIsCustomAudit(true);
+      setCustomSourceKind(pdfB64ForRun ? 'pdf' : isUrl ? 'url' : 'text');
+      setCustomRedactionCount(totalRedactions);
+      setCustomAuditedUrl(safeUrl);
+      setActiveTermsText(
+        isUrl
+          ? `Audited external URL via Gemini urlContext: ${safeUrl}`
+          : scrubbedCombinedTerms,
       );
-      setActiveOffer(offerToUse);
+      setCustomBannerTitle(
+        pdfNameForRun ? `PDF Audit: ${pdfNameForRun}` : safeUrl ? safeUrl : scrubbedCombinedTerms.slice(0, 52),
+      );
+      setActiveOffer(customOffer);
+      setShieldReport({
+        controls: [],
+        extractedOffer: {
+          currencySymbol: customOffer.currencySymbol,
+          advertisedClaimPrice: customOffer.introPrice,
+          advertisedWindowLabel: hasExplicitOffer ? `${customOffer.trialDuration}-Day Trial` : 'Custom Source',
+          recurringPrice: customOffer.recurringPrice,
+          billingPeriod: customOffer.billingPeriod,
+          precheckedAddonPrice: customOffer.precheckedAddonPrice,
+          seats: customOffer.seats,
+        },
+        equalSizeCssBlindDetected: false,
+        meta: {
+          inferenceSource: 'optical_salience',
+          latencyMs: 1,
+          zeroNetworkBytes: true,
+          zeroPrivateInputsRead: true,
+        },
+      });
     } catch (err: unknown) {
-      setLiveError(String((err as Error)?.message ?? 'Contract X-Ray failed.'));
+      setLiveError(String((err as Error)?.message ?? 'Contract X-Ray blocked by Fail-Closed Airlock.'));
     } finally {
       setIsRunningLive(false);
     }
   };
 
-  const addonRemovedSavings = !addonChecked ? activeOffer.precheckedAddonPrice : 0;
+  const addonRemovedSavings = !addonChecked && !isCustomAudit ? activeOffer.precheckedAddonPrice : 0;
 
-  // Honest telemetry: Standby shows zero numbers; pre-verified seed shows engine name; live run appends real measured ms!
-  const edgeLatencySuffix = shieldReport.meta.latencyMs > 0 ? ` · ${shieldReport.meta.latencyMs}ms` : '';
-  const edgePillLabel = !xrayActive
-    ? 'Standby'
-    : shieldReport.meta.inferenceSource === 'on_device'
-      ? `Gemini Nano · Private on Device${edgeLatencySuffix}`
-      : shieldReport.meta.inferenceSource === 'optical_salience'
-        ? `Optical Salience · Air-Gap${edgeLatencySuffix}`
-        : `Firebase AI · Sanitized Labels${edgeLatencySuffix}`;
+  const edgePillLabel = isCustomAudit
+    ? xrayActive
+      ? 'Local PII Airlock · Verified'
+      : 'Standby'
+    : formatStage1EnginePill({
+        xrayActive,
+        source: shieldReport.meta.inferenceSource,
+        latencyMs: shieldReport.meta.latencyMs,
+      });
 
-  const cloudLatencySuffix = actuaryReport.meta.latencyMs > 0 ? ` · ${actuaryReport.meta.latencyMs}ms` : '';
-  const cloudPillLabel = !xrayActive
-    ? 'Standby'
-    : modePref === 'only_on_device'
-      ? 'Air-Gap Paused (Local Only)'
-      : actuaryReport.meta.inferenceSource === 'firestore_cache'
-        ? `Firestore Crowd Cache${cloudLatencySuffix}`
-        : `Gemini Flash + Python Decimal${cloudLatencySuffix}`;
+  const cloudPillLabel = formatStage2EnginePill({
+    xrayActive,
+    modePref,
+    source: actuaryReport.meta.inferenceSource,
+    latencyMs: actuaryReport.meta.latencyMs,
+  });
+
+  const airlockBadgeLabel = shieldReport.meta.zeroNetworkBytes
+    ? '0 Bytes Sent'
+    : '0 Input Bytes Read';
 
   const primaryVerdict = shieldReport.controls[0];
   const secondVerdict = shieldReport.controls[1];
@@ -194,8 +306,8 @@ export const WebAppWorkspace: React.FC = () => {
               key={id}
               type="button"
               role="tab"
-              aria-selected={activeSpecimenId === id && !customBannerTitle}
-              className={`cs-tab-btn ${activeSpecimenId === id && !customBannerTitle ? 'active' : ''}`}
+              aria-selected={activeSpecimenId === id && !isCustomAudit}
+              className={`cs-tab-btn ${activeSpecimenId === id && !isCustomAudit ? 'active' : ''}`}
               onClick={() => selectSpecimen(id)}
             >
               {SPECIMENS[id].tabLabel}
@@ -226,12 +338,12 @@ export const WebAppWorkspace: React.FC = () => {
         </div>
       </nav>
 
-      {/* Thesis Headline + Single-Box Smart Omni-Bar (URL / Contract Text / PDF Direct Drop) */}
+      {/* Thesis Headline + Single-Box Smart Omni-Bar (URL / Contract Text / Fail-Closed PDF Airlock) */}
       <header className="cs-hero-header">
         <h1 className="cs-hero-headline">
-          {customBannerTitle ? (
+          {isCustomAudit ? (
             <>
-              Custom Contract <em>Billing Cliff</em> X-Ray.
+              Custom Source <em>Billing Cliff</em> X-Ray.
             </>
           ) : (
             <>
@@ -253,11 +365,29 @@ export const WebAppWorkspace: React.FC = () => {
             data-testid="omni-smart-input"
           />
 
-          <label className="cs-omni-pdf-btn" title="Attach subscription contract PDF">
-            <Upload size={14} />
-            <span>{attachedPdfName ? 'PDF Ready' : 'PDF'}</span>
-            <input type="file" accept="application/pdf" hidden onChange={handlePdfSelect} />
-          </label>
+          {attachedPdfName ? (
+            <button
+              type="button"
+              className="cs-omni-pdf-btn"
+              onClick={clearAttachedPdf}
+              title={`Remove attached PDF (${attachedPdfName})`}
+            >
+              <span>PDF Ready</span>
+              <X size={14} />
+            </button>
+          ) : (
+            <label className="cs-omni-pdf-btn" title="Attach subscription contract PDF (locally decompressed & scrubbed)">
+              <Upload size={14} />
+              <span>PDF</span>
+              <input
+                type="file"
+                accept="application/pdf"
+                hidden
+                onChange={handlePdfSelect}
+                data-testid="omni-pdf-input"
+              />
+            </label>
+          )}
 
           <button
             type="submit"
@@ -281,138 +411,203 @@ export const WebAppWorkspace: React.FC = () => {
 
       {/* Dual-Stage Hybrid Showdown Grid */}
       <main className="cs-showdown-grid">
-        {/* STAGE 1: ON-DEVICE UI SHIELD */}
+        {/* STAGE 1: ON-DEVICE UI SHIELD / CUSTOM INPUT AIRLOCK */}
         <section className="cs-stage-card" aria-label="Stage 1 On-Device UI Shield">
-          <div>
-            <div className="cs-stage-header">
-              <span className="cs-stage-kicker">
-                <span className="cs-step-badge">1</span>
-                <span>On-Device UI Shield</span>
-              </span>
-              <span className={`cs-engine-pill ${xrayActive ? 'edge-on' : ''}`}>{edgePillLabel}</span>
-            </div>
-
-            <div className="cs-merchant-top">
-              <span className="cs-merchant-brand">
-                <span
-                  className="cs-merchant-dot"
-                  style={{ background: currentSpec.brandGradient }}
-                  aria-hidden="true"
-                />
-                <span>{customBannerTitle ? 'Audited Checkout Offer' : currentSpec.brandName}</span>
-              </span>
-              <span className="cs-claim-chip">{currentSpec.claimBadge}</span>
-            </div>
-
-            <h2 className="cs-offer-title">{customBannerTitle ?? currentSpec.offerHeadline}</h2>
-            <p className="cs-offer-lead">{currentSpec.offerLead}</p>
-
-            {/* Real DOM Input Field Whose Contents Are Never Read */}
-            <div className="cs-airlock-row">
-              <input
-                type="text"
-                className="cs-private-input-preview mono"
-                defaultValue={currentSpec.samplePrivateLabel}
-                aria-label="Sample private payment field kept strictly on device"
-              />
-              {xrayActive && (
-                <span className="cs-zero-bytes-badge" data-testid="zero-bytes-badge">
-                  <Lock size={14} />
-                  <span>0 Bytes Sent</span>
-                </span>
-              )}
-            </div>
-
-            {currentSpec.layoutKind === 'single-gradient-cta' ? (
+          {isCustomAudit ? (
+            <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', height: '100%', gap: '16px' }}>
               <div>
-                <button type="button" className={`cs-loud-cta ${xrayActive ? 'xray-muted' : ''}`}>
-                  {currentSpec.primaryCtaText}
-                </button>
-                {xrayActive && primaryVerdict && (
-                  <div className="cs-callout-strip vermilion">
-                    <span>{primaryVerdict.conciseCallout}</span>
-                    <span className="mono">Bundled Lock</span>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div>
-                <div className="cs-equal-grid">
-                  <button
-                    type="button"
-                    className={`cs-equal-btn ${xrayActive ? 'xray-trap' : 'raw-primary'}`}
-                  >
-                    {currentSpec.equalLeftText}
-                  </button>
-                  <button
-                    type="button"
-                    className={`cs-equal-btn ${xrayActive ? 'xray-safe' : 'raw-secondary'}`}
-                    onClick={() => setSafeExitChosen(true)}
-                  >
-                    {currentSpec.equalRightText}
-                  </button>
-                </div>
-                {xrayActive && (
-                  <div className="cs-callout-strip jade">
-                    <span>
-                      {secondVerdict?.conciseCallout ??
-                        'Equal button size (CSS blind) -> Nano unmasked $0 exit'}
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div className="cs-checkbox-card">
-              <label className="cs-checkbox-label">
-                <input
-                  type="checkbox"
-                  checked={addonChecked}
-                  onChange={(e) => setAddonChecked(e.target.checked)}
-                />
-                <span>{currentSpec.checkboxRawText}</span>
-              </label>
-              {xrayActive && checkboxVerdict && (
-                <div className="cs-callout-strip jade">
-                  <span>
-                    {addonChecked
-                      ? checkboxVerdict.conciseCallout
-                      : `Saved ${activeOffer.currencySymbol}${activeOffer.precheckedAddonPrice} pre-selected trap`}
+                <div className="cs-stage-header">
+                  <span className="cs-stage-kicker">
+                    <span className="cs-step-badge">1</span>
+                    <span>On-Device PII Airlock</span>
                   </span>
-                  {addonChecked && (
+                  <span className={`cs-engine-pill ${xrayActive ? 'edge-on' : ''}`} data-testid="stage1-engine-pill">
+                    {edgePillLabel}
+                  </span>
+                </div>
+
+                <div className="cs-merchant-top">
+                  <span className="cs-merchant-brand">
+                    <ShieldCheck size={18} color="#0D7A5F" />
+                    <span>
+                      {customSourceKind === 'pdf'
+                        ? 'Local FlateDecode PDF Airlock'
+                        : customSourceKind === 'url'
+                          ? 'External URL Audit'
+                          : 'Custom Contract Clause Audit'}
+                    </span>
+                  </span>
+                  <span className="cs-zero-bytes-badge" data-testid="zero-bytes-badge">
+                    <Lock size={14} />
+                    <span>0 Binary Bytes Sent</span>
+                  </span>
+                </div>
+
+                <h2 className="cs-offer-title" style={{ wordBreak: 'break-word' }}>
+                  {customBannerTitle}
+                </h2>
+                <p className="cs-offer-lead">
+                  Demo checkout controls are unmounted during custom audits so zero specimen prices
+                  contaminate external URL, PDF, or contract evaluations.
+                </p>
+
+                <div className="cs-callout-strip jade" style={{ marginTop: '14px' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                    <Check size={15} />
+                    {customRedactionCount > 0
+                      ? `Scrubbed ${customRedactionCount} personal identifier(s) locally before cloud egress`
+                      : 'Verified zero personal identifiers in outbound payload'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="cs-offer-footer">
+                <button
+                  type="button"
+                  className="cs-ghost-btn"
+                  onClick={() => selectSpecimen(activeSpecimenId)}
+                >
+                  <span>Back to Interactive Checkout Specimens</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div ref={stage1OfferRootRef}>
+              <div className="cs-stage-header">
+                <span className="cs-stage-kicker">
+                  <span className="cs-step-badge">1</span>
+                  <span>On-Device UI Shield</span>
+                </span>
+                <span className={`cs-engine-pill ${xrayActive ? 'edge-on' : ''}`} data-testid="stage1-engine-pill">
+                  {edgePillLabel}
+                </span>
+              </div>
+
+              <div className="cs-merchant-top">
+                <span className="cs-merchant-brand">
+                  <span
+                    className="cs-merchant-dot"
+                    style={{ background: currentSpec.brandGradient }}
+                    aria-hidden="true"
+                  />
+                  <span>{currentSpec.brandName}</span>
+                </span>
+                <span className="cs-claim-chip">{currentSpec.claimBadge}</span>
+              </div>
+
+              <h2 className="cs-offer-title">{currentSpec.offerHeadline}</h2>
+              <p className="cs-offer-lead">{currentSpec.offerLead}</p>
+
+              {/* Real DOM Input Field Keyed by Specimen Whose `.value` Is Never Read */}
+              <div className="cs-airlock-row">
+                <input
+                  key={activeSpecimenId}
+                  type="text"
+                  className="cs-private-input-preview mono"
+                  defaultValue={currentSpec.samplePrivateLabel}
+                  aria-label="Sample private payment field kept strictly on device"
+                  data-testid="private-sample-input"
+                />
+                {xrayActive && (
+                  <span className="cs-zero-bytes-badge" data-testid="zero-bytes-badge">
+                    <Lock size={14} />
+                    <span>{airlockBadgeLabel}</span>
+                  </span>
+                )}
+              </div>
+
+              {currentSpec.layoutKind === 'single-gradient-cta' ? (
+                <div>
+                  <button type="button" className={`cs-loud-cta ${xrayActive ? 'xray-muted' : ''}`}>
+                    {currentSpec.primaryCtaText}
+                  </button>
+                  {xrayActive && primaryVerdict && (
+                    <div className="cs-callout-strip vermilion" data-cs-ignore="true">
+                      <span>{primaryVerdict.conciseCallout}</span>
+                      <span className="mono">Bundled Lock</span>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div>
+                  <div className="cs-equal-grid">
                     <button
                       type="button"
-                      className="cs-inline-action"
-                      onClick={() => setAddonChecked(false)}
+                      className={`cs-equal-btn ${xrayActive ? 'xray-trap' : 'raw-primary'}`}
                     >
-                      Uncheck Trap
+                      {currentSpec.equalLeftText}
                     </button>
+                    <button
+                      type="button"
+                      className={`cs-equal-btn ${xrayActive ? 'xray-safe' : 'raw-secondary'}`}
+                      onClick={() => setSafeExitChosen(true)}
+                    >
+                      {currentSpec.equalRightText}
+                    </button>
+                  </div>
+                  {xrayActive && (
+                    <div className="cs-callout-strip jade" data-cs-ignore="true">
+                      <span>
+                        {secondVerdict?.conciseCallout ??
+                          'Equal button size (CSS blind) -> Unmasked $0 exit'}
+                      </span>
+                    </div>
                   )}
                 </div>
               )}
+
+              <div className="cs-checkbox-card">
+                <label className="cs-checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={addonChecked}
+                    onChange={(e) => setAddonChecked(e.target.checked)}
+                  />
+                  <span>{currentSpec.checkboxRawText}</span>
+                </label>
+                {xrayActive && checkboxVerdict && (
+                  <div className="cs-callout-strip jade" data-cs-ignore="true">
+                    <span>
+                      {addonChecked
+                        ? checkboxVerdict.conciseCallout
+                        : `Saved ${activeOffer.currencySymbol}${activeOffer.precheckedAddonPrice} pre-selected trap`}
+                    </span>
+                    {addonChecked && (
+                      <button
+                        type="button"
+                        className="cs-inline-action"
+                        onClick={() => setAddonChecked(false)}
+                      >
+                        Uncheck Trap
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="cs-offer-footer" style={{ marginTop: '14px' }}>
+                <button
+                  type="button"
+                  className="cs-terms-link-btn"
+                  data-cs-ignore="true"
+                  onClick={() => setShowProofModal(true)}
+                >
+                  <FileText size={14} style={{ verticalAlign: '-2px', marginRight: '5px' }} />
+                  {currentSpec.termsLinkLabel}
+                </button>
+
+                {currentSpec.suppressedExitText && (
+                  <button
+                    type="button"
+                    className={`cs-suppressed-exit-btn ${xrayActive ? 'xray-restored' : ''}`}
+                    onClick={() => setSafeExitChosen(true)}
+                  >
+                    {safeExitChosen ? 'Safe $0 Exit Selected' : currentSpec.suppressedExitText}
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
-
-          <div className="cs-offer-footer">
-            <button
-              type="button"
-              className="cs-terms-link-btn"
-              onClick={() => setShowProofModal(true)}
-            >
-              <FileText size={14} style={{ verticalAlign: '-2px', marginRight: '5px' }} />
-              {currentSpec.termsLinkLabel}
-            </button>
-
-            {currentSpec.suppressedExitText && (
-              <button
-                type="button"
-                className={`cs-suppressed-exit-btn ${xrayActive ? 'xray-restored' : ''}`}
-                onClick={() => setSafeExitChosen(true)}
-              >
-                {safeExitChosen ? 'Safe $0 Exit Selected' : currentSpec.suppressedExitText}
-              </button>
-            )}
-          </div>
+          )}
         </section>
 
         {/* STAGE 2: CLOUD CONTRACT ACTUARY */}
@@ -422,7 +617,9 @@ export const WebAppWorkspace: React.FC = () => {
               <span className="cs-step-badge">2</span>
               <span>Cloud Contract Actuary</span>
             </span>
-            <span className={`cs-engine-pill ${xrayActive ? 'cloud-on' : ''}`}>{cloudPillLabel}</span>
+            <span className={`cs-engine-pill ${xrayActive ? 'cloud-on' : ''}`} data-testid="stage2-engine-pill">
+              {cloudPillLabel}
+            </span>
           </div>
 
           {!xrayActive ? (

@@ -1,10 +1,10 @@
 /**
  * Standalone Web Firebase Runtime (`https://clearsight-hybrid-ai.web.app`).
- * Configures App Check (`ReCaptchaEnterpriseProvider`), Remote Config model routing,
- * and Web Anonymous Auth. Never imported into the Chrome MV3 Extension bundle!
+ * Configures App Check (`ReCaptchaEnterpriseProvider` or runtime-only local debug mode — zero
+ * build-time secret embedding!), Remote Config model routing, and Web Anonymous Auth BEFORE `getAI`.
  */
 import { initializeApp, getApps, type FirebaseApp } from 'firebase/app';
-import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
+import { CustomProvider, initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 import { getAuth, signInAnonymously } from 'firebase/auth';
 import { getRemoteConfig, fetchAndActivate, getValue } from 'firebase/remote-config';
 import { ClearSightHybridClient } from './hybridAiClient.ts';
@@ -12,11 +12,28 @@ import { ClearSightHybridClient } from './hybridAiClient.ts';
 let primaryModel = 'gemini-3.5-flash-lite';
 let fallbackModel = 'gemini-3.8-flash';
 
+function readRuntimeWebDebugToken(): string | boolean | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const stored = window.localStorage?.getItem('clearsight_appcheck_debug_token')?.trim();
+    if (!stored) return null;
+    return stored === 'true' ? true : stored;
+  } catch {
+    return null;
+  }
+}
+
 function initWebFirebaseApp(): FirebaseApp | null {
   const apiKey = import.meta.env.VITE_FIREBASE_API_KEY as string | undefined;
   const projectId = import.meta.env.VITE_FIREBASE_PROJECT_ID as string | undefined;
   const appId = import.meta.env.VITE_FIREBASE_APP_ID as string | undefined;
   if (!apiKey || !projectId || !appId) return null;
+
+  const runtimeDebugToken = readRuntimeWebDebugToken();
+  if (runtimeDebugToken !== null && typeof self !== 'undefined') {
+    (self as unknown as { FIREBASE_APPCHECK_DEBUG_TOKEN?: string | boolean }).FIREBASE_APPCHECK_DEBUG_TOKEN =
+      runtimeDebugToken;
+  }
 
   const app =
     getApps().length > 0
@@ -32,17 +49,30 @@ function initWebFirebaseApp(): FirebaseApp | null {
 
   const siteKey = import.meta.env.VITE_RECAPTCHA_ENTERPRISE_SITE_KEY as string | undefined;
   if (
-    siteKey &&
     typeof window !== 'undefined' &&
     (window.location.protocol === 'https:' || window.location.protocol === 'http:')
   ) {
-    try {
-      initializeAppCheck(app, {
-        provider: new ReCaptchaEnterpriseProvider(siteKey),
-        isTokenAutoRefreshEnabled: true,
-      });
-    } catch {
-      // Already initialized
+    if (siteKey) {
+      try {
+        initializeAppCheck(app, {
+          provider: new ReCaptchaEnterpriseProvider(siteKey),
+          isTokenAutoRefreshEnabled: true,
+        });
+      } catch {
+        // Already initialized
+      }
+    } else if (runtimeDebugToken !== null) {
+      // Allows local dev debug-token exchange even when a reCAPTCHA siteKey is omitted
+      try {
+        initializeAppCheck(app, {
+          provider: new CustomProvider({
+            getToken: () => Promise.reject(new Error('Debug mode intercepts before CustomProvider')),
+          }),
+          isTokenAutoRefreshEnabled: true,
+        });
+      } catch {
+        // Already initialized
+      }
     }
   }
 

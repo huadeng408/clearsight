@@ -1,26 +1,46 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Public crowd-shield actuary cache keyed by SHA256(SHA256(NFKC(ToS)) + ":" + canonicalJson(OfferPricingContext))
-    // Create-only to prevent cache poisoning or overwriting verified models.
-    match /terms_audits/{compositeHash} {
+    // Tier 1: Admin-curated global verified registry (strictly read-only for clients;
+    // zero possibility of anonymous First-Write Cache Poisoning).
+    match /public_terms_audits/{compositeHash} {
       allow get: if compositeHash.matches('^[a-f0-9]{64}$');
+      allow list, create, update, delete: if false;
+    }
+
+    // Tier 2: Strict UID-isolated per-user verified contract vault (`request.auth.uid == uid`).
+    // An anonymous or authenticated user can ONLY read/write their own vault and can never poison another user.
+    match /users/{uid}/terms_audits/{compositeHash} {
+      allow get: if request.auth != null
+        && request.auth.uid == uid
+        && compositeHash.matches('^[a-f0-9]{64}$');
       allow create: if request.auth != null
+        && request.auth.uid == uid
         && compositeHash.matches('^[a-f0-9]{64}$')
         && request.resource.data.keys().hasAll([
           'cacheKey',
+          'ownerUid',
           'safeCutoffDay',
           'ambushDay',
           'ambushLiabilityAmount',
           'annualMaxExposure',
           'smokingGunQuote',
+          'executedPythonScript',
           'schemaVersion'
         ])
         && request.resource.data.cacheKey == compositeHash
+        && request.resource.data.ownerUid == request.auth.uid
         && request.resource.data.schemaVersion == 2
         && request.resource.data.ambushLiabilityAmount is number
-        && request.resource.data.ambushLiabilityAmount >= 0;
-      allow update, delete: if false;
+        && request.resource.data.ambushLiabilityAmount > 0
+        && request.resource.data.executedPythonScript is string
+        && request.resource.data.executedPythonScript.size() >= 20;
+      allow list, update, delete: if false;
+    }
+
+    // Legacy unisolated path permanently sealed.
+    match /terms_audits/{docId} {
+      allow read, write: if false;
     }
   }
 }

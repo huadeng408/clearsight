@@ -2,23 +2,34 @@
 /**
  * Local CI Secret & Code Hygiene Scanner (`npm run lint`).
  * Fails closed if any tracked/source file contains hardcoded Google API keys,
- * private keys, forbidden number-flow imports, or localhost URLs in UI source.
+ * private keys, build-time App Check debug token env vars, forbidden number-flow imports,
+ * localhost deadlinks, or `.value` reads in `domClusterResolver.ts`.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 
 const ROOT = process.cwd();
 const SCAN_DIRS = ['src', 'tests', 'scripts', 'public'];
-const ROOT_FILES = ['index.html', 'sidepanel.html', 'package.json', 'firebase.json', 'firestore.rules'];
+const ROOT_FILES = [
+  '.env.example',
+  'index.html',
+  'sidepanel.html',
+  'package.json',
+  'firebase.json',
+  'firestore.rules',
+];
 
 const FORBIDDEN_PATTERNS = [
   { name: 'Hardcoded Google API Key', regex: /AIza[0-9A-Za-z_-]{33}/ },
   { name: 'Private Key Header', regex: /-----BEGIN (?:RSA |EC )?PRIVATE KEY-----/ },
+  {
+    name: 'Build-time bundled App Check Debug Token env',
+    regex: new RegExp('VITE_FIREBASE_APPCHECK_' + 'DEBUG_TOKEN'),
+  },
   { name: 'Forbidden number-flow package', regex: new RegExp('@number-flow' + '/react') },
   { name: 'Hardcoded 127.0.0.1 UI Deadlink', regex: /http:\/\/127\.0\.0\.1:\d+/ },
 ];
 
-// Hard check: DOM resolver executable code must NEVER read element.value / element.defaultValue
 const VALUE_READ_REGEX = /\.(?:value|defaultValue)\b/;
 
 function stripComments(source) {
@@ -33,7 +44,7 @@ function walkFiles(dir, out = []) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       walkFiles(full, out);
-    } else if (/\.(ts|tsx|js|mjs|json|html|css|rules)$/.test(entry.name)) {
+    } else if (/\.(ts|tsx|js|mjs|json|html|css|rules|example)$/.test(entry.name)) {
       out.push(full);
     }
   }
