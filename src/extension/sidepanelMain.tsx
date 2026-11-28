@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../styles/design-system.css';
 import { extHybridClient } from './firebaseExtRuntime.ts';
+import { isPdfExternalUrl } from '../core/piiAirlockGuard.ts';
 import { formatSidePanelStatus } from '../core/telemetryLabels.ts';
 import type {
   CloudContractActuaryReport,
@@ -102,9 +103,8 @@ const SidePanelBootstrap: React.FC = () => {
       if (modeToUse === 'prefer_on_device' && scanResp.cluster.hasOfferSignals) {
         let termsPlain = scanResp.cluster.inlineTermsText ?? '';
         const discoveredUrl = scanResp.cluster.discoveredTermsUrl;
-        const isPdfHref = Boolean(discoveredUrl && /\.pdf(?:$|[?#])/i.test(discoveredUrl));
-        // Never allow raw .pdf URLs to be forwarded to cloud urlContext un-airlocked
-        let externalUrlForCloud = isPdfHref ? null : discoveredUrl;
+        const isPdfHref = Boolean(discoveredUrl && isPdfExternalUrl(discoveredUrl));
+        let externalUrlForCloud: string | null = termsPlain || isPdfHref ? null : discoveredUrl;
         let blockedByAirlock = false;
 
         if (!termsPlain && discoveredUrl && chromeApi.runtime?.sendMessage) {
@@ -117,9 +117,9 @@ const SidePanelBootstrap: React.FC = () => {
             externalUrlForCloud = null;
           } else if (fetched?.ok) {
             termsPlain = fetched.plainText;
-            if (fetched.isPdf) {
-              externalUrlForCloud = null;
-            }
+            // Once cross-origin HTML or PDF terms are extracted locally, scrub & send plain text ONLY
+            // so cloud urlContext never reconnects directly to the unredacted source URL!
+            externalUrlForCloud = null;
           } else {
             externalUrlForCloud = null;
           }

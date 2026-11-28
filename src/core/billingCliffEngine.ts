@@ -31,6 +31,52 @@ export function createUnassumedOfferContext(): OfferPricingContext {
   };
 }
 
+/**
+ * Computes exact adjusted cliff and max-exposure liabilities when an optional pre-checked add-on
+ * checkbox is deselected, distinguishing immediate recurring/upfront add-ons from deferred check-in
+ * ancillaries (`windowUnit === 'hours'`, e.g. +$19 SMS fee above a $288 Hour-25 fare cliff).
+ */
+export function computeAdjustedCliffMetrics(
+  report: CloudContractActuaryReport,
+  addonRemovedSavings = 0,
+): { adjustedAmbush: number; adjustedAnnual: number } {
+  const safeSavings = Math.max(0, addonRemovedSavings);
+  if (safeSavings <= 0) {
+    return {
+      adjustedAmbush: report.ambushLiabilityAmount,
+      adjustedAnnual: report.annualMaxExposure,
+    };
+  }
+
+  if (report.windowUnit === 'hours') {
+    const deferredPortion = Math.max(
+      0,
+      Number((report.annualMaxExposure - report.ambushLiabilityAmount).toFixed(2)),
+    );
+    const deferredOffset = Math.min(safeSavings, deferredPortion);
+    const immediateOffset = Math.max(0, Number((safeSavings - deferredOffset).toFixed(2)));
+    const adjustedAmbush = Math.max(
+      0,
+      Number((report.ambushLiabilityAmount - immediateOffset).toFixed(2)),
+    );
+    const adjustedAnnual = Math.max(
+      adjustedAmbush,
+      Number((report.annualMaxExposure - safeSavings).toFixed(2)),
+    );
+    return { adjustedAmbush, adjustedAnnual };
+  }
+
+  const adjustedAmbush = Math.max(
+    0,
+    Number((report.ambushLiabilityAmount - safeSavings).toFixed(2)),
+  );
+  const adjustedAnnual = Math.max(
+    adjustedAmbush,
+    Number((report.annualMaxExposure - safeSavings * 12).toFixed(2)),
+  );
+  return { adjustedAmbush, adjustedAnnual };
+}
+
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);

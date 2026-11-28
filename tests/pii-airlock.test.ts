@@ -516,3 +516,278 @@ test('Seam S3.10: MV3 firebaseExtRuntime activates App Check from async chrome.s
     globalThis.fetch = prevFetch;
   }
 });
+
+test('Seam S3.11: Blocks percent-encoded URL PII egress and routes .pdf externalTermsUrl through Fail-Closed local PDF Airlock', async () => {
+  // 1. Percent-encoded email (%40) and SSN (%2D) MUST trigger assertZeroPiiEgress
+  assert.throws(
+    () =>
+      assertZeroPiiEgress(
+        'https://merchant.example/terms?email=alex.rivera%40studio.org&ssn=123%2D45%2D6789',
+      ),
+    PiiAirlockEgressError,
+  );
+
+  // 1b. Plus-addressed emails (`alex.rivera+vip%40studio.org`), path phones, and matrix/path .pdf URLs
+  const { isPdfExternalUrl, sanitizeExternalUrlForAirlock } = await import(
+    '../src/core/piiAirlockGuard.ts'
+  );
+  const plusScrubbed = sanitizeExternalUrlForAirlock(
+    'https://merchant.example/users/(415)+890-2311/terms?email=alex.rivera+vip%40studio.org#acct=alex.rivera%2Bvip%40studio.org',
+  );
+  assert.equal(plusScrubbed.redactionCount, 3);
+  assert.ok(!plusScrubbed.sanitizedText.includes('alex.rivera'));
+  assert.ok(!plusScrubbed.sanitizedText.includes('890-2311'));
+  assert.equal(
+    isPdfExternalUrl('https://merchant.example/docs/scanned-contract.pdf/download?v=1'),
+    true,
+  );
+  assert.equal(isPdfExternalUrl('https://merchant.example/scanned-contract.pdf;v=2'), true);
+  assert.equal(isPdfExternalUrl('https://merchant.example/legal/download?format=pdf'), true);
+
+  // 2. Core SDK runCloudContractActuary MUST intercept .pdf externalTermsUrl locally and FAIL CLOSED on scanned PDFs
+  const { ClearSightHybridClient } = await import('../src/core/hybridAiClient.ts');
+  const { createUnassumedOfferContext } = await import('../src/core/billingCliffEngine.ts');
+
+  const prevFetch = globalThis.fetch;
+  try {
+    const scannedPdfBytes = Buffer.from(
+      '%PDF-1.7\n1 0 obj << /Subtype /Image /Filter /DCTDecode /Length 4 >>\nstream\r\n\xff\xd8\xff\xd9\r\nendstream\nendobj\n%%EOF',
+      'latin1',
+    );
+    globalThis.fetch = (async () =>
+      new Response(scannedPdfBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'application/pdf' },
+      })) as typeof fetch;
+
+    const client = new ClearSightHybridClient({ app: null });
+    await assert.rejects(
+      () =>
+        client.runCloudContractActuary({
+          offer: createUnassumedOfferContext(),
+          rawTermsText: '',
+          externalTermsUrl:
+            'https://merchant.example/scanned-contract.pdf?email=alex.rivera%40studio.org&ssn=123%2D45%2D6789',
+          unassumedOffer: true,
+          forceFreshCloud: true,
+        }),
+      PdfAirlockExtractionError,
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('Seam S3.12: Isolates per-font ToUnicode CMaps (no cross-font @->space clobber), decodes 1-byte LibreOffice subset CMaps, and supports ReportLab ASCII85Decode', () => {
+  // 1. Dual /Identity-H fonts where /F2 maps <0001> to space MUST NOT clobber /F1's <0001> -> '@'
+  const cmapF1 = zlib.deflateSync(
+    Buffer.from(
+      [
+        'begincmap',
+        '1 beginbfchar',
+        '<0001> <0040>',
+        'endbfchar',
+        '2 beginbfrange',
+        '<0010> <0029> <0061>',
+        '<0030> <0030> <002E>',
+        'endbfrange',
+        'endcmap',
+      ].join('\n'),
+      'latin1',
+    ),
+  );
+  const cmapF2 = zlib.deflateSync(
+    Buffer.from('begincmap\n1 beginbfchar\n<0001> <0020>\nendbfchar\nendcmap', 'latin1'),
+    // Overwrites <0001> -> ' ' if merged globally!
+  );
+  // Encode "alex.rivera@studio.org" in /F1 (<0010>=a, <001B>=l, <0014>=e, <0027>=x, <0030>=., <0021>=r, <0018>=i, <0025>=v, <0022>=s, <0023>=t, <0024>=u, <0013>=d, <001E>=o, <0016>=g, <0001>=@)
+  const f1EmailHex = '0010001B001400270030002100180025001400210010000100220023002400130018001E0030001E00210016';
+  const dualFontStream = zlib.deflateSync(
+    Buffer.from(
+      `BT /F1 10 Tf <${f1EmailHex}> Tj /F2 10 Tf <0001> Tj (Master Agreement Section 9.2 fee $59.99) Tj ET`,
+      'latin1',
+    ),
+  );
+  const dualFontPdf = Buffer.concat([
+    Buffer.from(
+      [
+        '%PDF-1.7',
+        '1 0 obj << /Type /Page /Resources << /Font << /F1 2 0 R /F2 4 0 R >> >> /Contents 6 0 R >> endobj',
+        '2 0 obj << /Type /Font /Subtype /Type0 /Encoding /Identity-H /DescendantFonts [20 0 R] /ToUnicode 3 0 R >> endobj',
+        '20 0 obj << /Type /Font /Subtype /CIDFontType2 /BaseFont /AAA+Inter >> endobj',
+        `3 0 obj << /Filter /FlateDecode /Length ${cmapF1.length} >>\nstream\r\n`,
+      ].join('\n'),
+      'latin1',
+    ),
+    cmapF1,
+    Buffer.from(
+      `\r\nendstream\nendobj\n4 0 obj << /Type /Font /Subtype /Type0 /Encoding /Identity-H /DescendantFonts [40 0 R] /ToUnicode 5 0 R >> endobj\n40 0 obj << /Type /Font /Subtype /CIDFontType2 /BaseFont /BBB+Inter >> endobj\n5 0 obj << /Filter /FlateDecode /Length ${cmapF2.length} >>\nstream\r\n`,
+      'latin1',
+    ),
+    cmapF2,
+    Buffer.from(
+      `\r\nendstream\nendobj\n6 0 obj << /Filter /FlateDecode /Length ${dualFontStream.length} >>\nstream\r\n`,
+      'latin1',
+    ),
+    dualFontStream,
+    Buffer.from('\r\nendstream\nendobj\n%%EOF\n', 'latin1'),
+  ]).toString('base64');
+
+  const dualAudit = inspectAndScrubPdfPayload(dualFontPdf);
+  assert.equal(dualAudit.redactionCount, 1);
+  assert.ok(!dualAudit.scrubbedExtractedText.includes('alex.rivera'));
+  assert.ok(!dualAudit.scrubbedExtractedText.includes('studio.org'));
+
+  // 1b. Form XObject (`/Subtype /Form`) with its own `/Resources << /Font << /F1 ... >> >>` MUST NOT be clobbered by Page `/F1`
+  const formStream = zlib.deflateSync(
+    Buffer.from(
+      `BT /F1 10 Tf <${f1EmailHex}> Tj /F9 10 Tf ( Master Agreement Section 9.2 fee $59.99) Tj ET`,
+      'latin1',
+    ),
+  );
+  const pageWithFormStream = zlib.deflateSync(
+    Buffer.from('BT /F1 10 Tf <0001> Tj /F9 10 Tf ( Section 14.3 penalty) Tj ET', 'latin1'),
+  );
+  const formXObjPdf = Buffer.concat([
+    Buffer.from(
+      `%PDF-1.7\n1 0 obj << /Type /XObject /Subtype /Form /Resources << /Font << /F1 2 0 R /F9 8 0 R >> >> /Filter /FlateDecode /Length ${formStream.length} >>\nstream\r\n`,
+      'latin1',
+    ),
+    formStream,
+    Buffer.from(
+      `\r\nendstream\nendobj\n2 0 obj << /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 3 0 R >> endobj\n3 0 obj << /Filter /FlateDecode /Length ${cmapF1.length} >>\nstream\r\n`,
+      'latin1',
+    ),
+    cmapF1,
+    Buffer.from(
+      `\r\nendstream\nendobj\n4 0 obj << /Type /Page /Resources << /Font << /F1 5 0 R /F9 8 0 R >> >> /Contents 7 0 R >> endobj\n5 0 obj << /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 6 0 R >> endobj\n6 0 obj << /Filter /FlateDecode /Length ${cmapF2.length} >>\nstream\r\n`,
+      'latin1',
+    ),
+    cmapF2,
+    Buffer.from(
+      `\r\nendstream\nendobj\n7 0 obj << /Filter /FlateDecode /Length ${pageWithFormStream.length} >>\nstream\r\n`,
+      'latin1',
+    ),
+    pageWithFormStream,
+    Buffer.from(
+      '\r\nendstream\nendobj\n8 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n%%EOF\n',
+      'latin1',
+    ),
+  ]).toString('base64');
+
+  const formAudit = inspectAndScrubPdfPayload(formXObjPdf);
+  assert.equal(formAudit.redactionCount, 1);
+  assert.ok(!formAudit.scrubbedExtractedText.includes('alex.rivera'));
+  assert.ok(!formAudit.scrubbedExtractedText.includes('studio.org'));
+
+  // 2. LibreOffice Writer 1-byte subset TrueType font (<01>..<06> -> "Clause") + literal/hex stream
+  const libreCmap = zlib.deflateSync(
+    Buffer.from(
+      'begincmap\n6 beginbfchar\n<01> <0043>\n<02> <006C>\n<03> <0061>\n<04> <0075>\n<05> <0073>\n<06> <0065>\nendbfchar\nendcmap',
+      'latin1',
+    ),
+  );
+  const libreContent = zlib.deflateSync(
+    Buffer.from(
+      'BT /F1 12 Tf [<010203040506> -180 <010203040506>] TJ /F2 12 Tf ( Section 9.2 annual renewal fee $59.99 user bob@libre.org) Tj ET',
+      'latin1',
+    ),
+  );
+  const librePdf = Buffer.concat([
+    Buffer.from(
+      [
+        '%PDF-1.7',
+        '1 0 obj << /Type /Page /Resources << /Font << /F1 2 0 R /F2 4 0 R >> >> /Contents 5 0 R >> endobj',
+        '2 0 obj << /Type /Font /Subtype /TrueType /FirstChar 1 /LastChar 6 /ToUnicode 3 0 R >> endobj',
+        `3 0 obj << /Filter /FlateDecode /Length ${libreCmap.length} >>\nstream\r\n`,
+      ].join('\n'),
+      'latin1',
+    ),
+    libreCmap,
+    Buffer.from(
+      `\r\nendstream\nendobj\n4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n5 0 obj << /Filter /FlateDecode /Length ${libreContent.length} >>\nstream\r\n`,
+      'latin1',
+    ),
+    libreContent,
+    Buffer.from('\r\nendstream\nendobj\n%%EOF\n', 'latin1'),
+  ]).toString('base64');
+
+  const libreAudit = inspectAndScrubPdfPayload(librePdf);
+  assert.equal(libreAudit.redactionCount, 1);
+  assert.ok(libreAudit.scrubbedExtractedText.includes('Clause'));
+  assert.ok(!libreAudit.scrubbedExtractedText.includes('bob@libre.org'));
+
+  // 3. ReportLab [/ASCII85Decode /FlateDecode] stream pipeline
+  function encodeAscii85(buf: Buffer): string {
+    let out = '';
+    for (let i = 0; i < buf.length; i += 4) {
+      const rem = buf.length - i;
+      if (rem >= 4) {
+        const val = buf.readUInt32BE(i);
+        if (val === 0) {
+          out += 'z';
+          continue;
+        }
+        const chars = new Array<string>(5);
+        let cur = val;
+        for (let k = 4; k >= 0; k--) {
+          chars[k] = String.fromCharCode((cur % 85) + 33);
+          cur = Math.floor(cur / 85);
+        }
+        out += chars.join('');
+      } else {
+        const padded = Buffer.alloc(4, 0);
+        buf.copy(padded, 0, i, buf.length);
+        let cur = padded.readUInt32BE(0);
+        const chars = new Array<string>(5);
+        for (let k = 4; k >= 0; k--) {
+          chars[k] = String.fromCharCode((cur % 85) + 33);
+          cur = Math.floor(cur / 85);
+        }
+        out += chars.slice(0, rem + 1).join('');
+      }
+    }
+    return out + '~>';
+  }
+
+  const rlFlate = zlib.deflateSync(
+    Buffer.from(
+      'BT /F1 10 Tf (ReportLab Master Agreement Section 9.2 fee $59.99 account sue@reportlab.org) Tj ET',
+      'latin1',
+    ),
+  );
+  const rlA85 = Buffer.from(encodeAscii85(rlFlate), 'ascii');
+  const reportLabPdf = Buffer.concat([
+    Buffer.from(
+      `%PDF-1.4\n1 0 obj << /Filter [/ASCII85Decode /FlateDecode] /Length ${rlA85.length} >>\nstream\r\n`,
+      'latin1',
+    ),
+    rlA85,
+    Buffer.from('\r\nendstream\nendobj\n%%EOF\n', 'latin1'),
+  ]).toString('base64');
+
+  const rlAudit = inspectAndScrubPdfPayload(reportLabPdf);
+  assert.equal(rlAudit.redactionCount, 1);
+  assert.ok(rlAudit.scrubbedExtractedText.includes('ReportLab Master Agreement Section 9.2'));
+  assert.ok(!rlAudit.scrubbedExtractedText.includes('sue@reportlab.org'));
+});
+
+test('Seam S3.13: Preserves ISO 32000-1 §7.3.4.2 unescaped balanced parentheses inside Tj and TJ contract clauses', () => {
+  const balancedParenPdf = buildRealFlatePdfBase64(
+    [
+      'BT /F1 10 Tf',
+      '(Section 2.1 Introductory Access: US$0.99 today for 14-day access.) Tj',
+      '0 -14 Td (Section 9.2 Notice Cutoff: Written notice at least ten (10) calendar days prior (on or before Day 4) for alex@studio.org.) Tj',
+      '0 -14 Td [(Section 14.3 Early Termination: Lump-sum fee equal to fifty percent (50%) of remaining balance ($329.95 (USD)).)] TJ',
+      'ET',
+    ].join('\n'),
+  );
+
+  const audit = inspectAndScrubPdfPayload(balancedParenPdf);
+  assert.equal(audit.redactionCount, 1);
+  assert.ok(audit.scrubbedExtractedText.includes('Section 9.2'));
+  assert.ok(audit.scrubbedExtractedText.includes('ten (10) calendar days'));
+  assert.ok(audit.scrubbedExtractedText.includes('Section 14.3'));
+  assert.ok(audit.scrubbedExtractedText.includes('fifty percent (50%)'));
+  assert.ok(!audit.scrubbedExtractedText.includes('alex@studio.org'));
+});

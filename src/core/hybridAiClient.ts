@@ -29,7 +29,10 @@ import type {
 } from './types.ts';
 import {
   assertZeroPiiEgress,
+  fetchAndScrubRemotePdfAirlock,
   inspectAndScrubPdfPayload,
+  probeExtensionlessUrlForPdfAirlock,
+  sanitizeExternalUrlForAirlock,
   scrubPersonalIdentifiers,
 } from './piiAirlockGuard.ts';
 import {
@@ -506,13 +509,30 @@ export class ClearSightHybridClient {
     const scrubbedText = scrubPersonalIdentifiers(rawTermsText);
     let combinedScrubbedTerms = scrubbedText.sanitizedText;
     const allRedactedSpans = [...scrubbedText.redactedSpans];
+    let usedLocalPdfAirlock = Boolean(pdfBase64NoPrefix);
 
-    // Scrub query/fragment PII out of external URLs before including in urlContext prompt!
+    // Percent-decode & scrub external URLs, and intercept `.pdf` URLs through local Fail-Closed PDF Airlock!
     let safeExternalUrl: string | null = null;
     if (externalTermsUrl) {
-      const urlScrub = scrubPersonalIdentifiers(externalTermsUrl);
-      allRedactedSpans.push(...urlScrub.redactedSpans);
-      safeExternalUrl = urlScrub.sanitizedText;
+      const urlAudit = sanitizeExternalUrlForAirlock(externalTermsUrl);
+      allRedactedSpans.push(...urlAudit.redactedSpans);
+      if (urlAudit.isPdfUrl) {
+        const remotePdf = await fetchAndScrubRemotePdfAirlock(externalTermsUrl);
+        allRedactedSpans.push(...remotePdf.redactedSpans);
+        combinedScrubbedTerms = `${combinedScrubbedTerms}\n${remotePdf.scrubbedExtractedText}`.trim();
+        usedLocalPdfAirlock = true;
+        safeExternalUrl = null;
+      } else {
+        const probedPdf = await probeExtensionlessUrlForPdfAirlock(externalTermsUrl);
+        if (probedPdf) {
+          allRedactedSpans.push(...probedPdf.redactedSpans);
+          combinedScrubbedTerms = `${combinedScrubbedTerms}\n${probedPdf.scrubbedExtractedText}`.trim();
+          usedLocalPdfAirlock = true;
+          safeExternalUrl = null;
+        } else {
+          safeExternalUrl = urlAudit.sanitizedText;
+        }
+      }
     }
 
     if (pdfBase64NoPrefix) {
@@ -526,7 +546,9 @@ export class ClearSightHybridClient {
       assertZeroPiiEgress(safeExternalUrl, allRedactedSpans);
     }
 
-    const pdfDigest = pdfBase64NoPrefix ? await sha256Hex(`pdf-scrubbed:${combinedScrubbedTerms}`) : '';
+    const pdfDigest = usedLocalPdfAirlock
+      ? await sha256Hex(`pdf-scrubbed:${combinedScrubbedTerms}`)
+      : '';
     const keyBasis = pdfDigest
       ? `${pdfDigest}:${combinedScrubbedTerms}`
       : combinedScrubbedTerms || safeExternalUrl || 'empty';

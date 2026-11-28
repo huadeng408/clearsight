@@ -2,12 +2,12 @@
  * Fail-Closed Client-Side PII Airlock & Zero-Binary-Egress Firewall (SPEC-CLEARSIGHT-V2 §2.1 & Seam S3).
  *
  * Security Guarantees:
- * 1. Raw PDF binaries and raw HTML bytes NEVER leave the browser (`inlineData` binary egress is 100% forbidden).
- * 2. Uploaded PDFs are decompressed locally via `fflate` (`/FlateDecode` zlib/deflate + PNG row predictors +
- *    `/ASCIIHexDecode`), strictly extracting page text operators (`[...] TJ` stripped before standalone `(...)`/`<...>`
- *    to prevent kerning-split PII fragments from leaking) while ignoring `/Info` & XMP metadata dictionaries.
- * 3. Encrypted (`/Encrypt`), unsupported-filter (`/LZWDecode`, `/ASCII85Decode`), image-only scanned PDFs, or
- *    unreadable custom-glyph PDFs FAIL CLOSED (`PdfAirlockExtractionError`).
+ * 1. Raw PDF binaries, raw `.pdf` URLs, and raw HTML bytes NEVER leave the browser (`inlineData` binary egress is 100% forbidden).
+ * 2. Uploaded and linked PDFs are decompressed locally via `fflate` (`/FlateDecode`, `/ASCII85Decode`, `/ASCIIHexDecode`,
+ *    PNG row predictors), isolating `ToUnicode` CMaps strictly per `/Font` resource (both 2-byte `/Identity-H` CIDs and
+ *    1-byte TrueType subsets) and parsing ISO 32000-1 §7.3.4.2 balanced parentheses + `Td`/`Tm` same-line stitching.
+ * 3. Encrypted (`/Encrypt`), unsupported-filter (`/LZWDecode`, `/RunLengthDecode`, `/Crypt`), unmapped custom-glyph PDFs,
+ *    unreachable `.pdf` external URLs, or scanned image PDFs FAIL CLOSED (`PdfAirlockExtractionError`).
  */
 import { inflateSync, unzlibSync } from 'fflate';
 
@@ -96,6 +96,145 @@ export function scrubPersonalIdentifiers(rawText: string): ScrubbedTextResult {
   };
 }
 
+/**
+ * Safely decodes up to 3 layers of percent-encoding (`%40` -> `@`, `%2540` -> `@`),
+ * falling back to byte-wise printable ASCII decoding if invalid UTF-8 sequences are mixed in.
+ */
+function percentDecodeMultiPass(input: string): string {
+  let current = input;
+  for (let pass = 0; pass < 3; pass++) {
+    if (!/%[0-9A-Fa-f]{2}/.test(current)) break;
+    const next = current.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+      try {
+        return decodeURIComponent(seq);
+      } catch {
+        return seq.replace(/%([0-9A-Fa-f]{2})/g, (pair, hex: string) => {
+          const code = parseInt(hex, 16);
+          return code >= 0x20 && code <= 0x7e ? String.fromCharCode(code) : pair;
+        });
+      }
+    });
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+export function isPdfExternalUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  const decoded = percentDecodeMultiPass(trimmed);
+  const pdfPattern =
+    /\.pdf(?:$|[\/;?#&])|[?&](?:format|type|ext|mime|output)=(?:application\/)?pdf(?:$|[&#])/i;
+  return pdfPattern.test(trimmed) || pdfPattern.test(decoded);
+}
+
+function scrubUrlComponentTwoPass(rawDecoded: string): ScrubbedTextResult {
+  // Pass 1: Scrub with `+` preserved so Gmail/RFC plus-addressed emails (`alex+vip@studio.org`) are redacted whole
+  const pass1 = scrubPersonalIdentifiers(rawDecoded);
+  const redactedSpans = [...pass1.redactedSpans];
+  let sanitized = pass1.sanitizedText;
+
+  // Pass 2: Normalize `+` spaces (`(415)+890-2311`, `+1+415+890+2311`, `4532+0151+1283+0366`) and scrub remaining PII
+  if (sanitized.includes('+')) {
+    const plusNormalized = sanitized.replace(/(?<=\S)\+(?=\S)/g, ' ');
+    const pass2 = scrubPersonalIdentifiers(plusNormalized);
+    if (pass2.redactionCount > 0) {
+      sanitized = pass2.sanitizedText;
+      redactedSpans.push(...pass2.redactedSpans);
+    }
+  }
+
+  return {
+    sanitizedText: sanitized,
+    redactedSpans,
+    redactionCount: redactedSpans.length,
+  };
+}
+
+export function sanitizeExternalUrlForAirlock(
+  rawUrl: string,
+): ScrubbedTextResult & { isPdfUrl: boolean } {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new PdfAirlockExtractionError('Airlock blocked egress: invalid external URL.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new PdfAirlockExtractionError('Airlock blocked egress: unsupported URL protocol.');
+  }
+
+  const isPdfUrl = isPdfExternalUrl(trimmed);
+  const redactedSpans: string[] = [];
+
+  if (parsed.username || parsed.password) {
+    if (parsed.username) redactedSpans.push(percentDecodeMultiPass(parsed.username));
+    if (parsed.password) redactedSpans.push(percentDecodeMultiPass(parsed.password));
+    parsed.username = '';
+    parsed.password = '';
+  }
+
+  const decodedPath = percentDecodeMultiPass(parsed.pathname);
+  const pathScrub = scrubUrlComponentTwoPass(decodedPath);
+  redactedSpans.push(...pathScrub.redactedSpans);
+  parsed.pathname = pathScrub.sanitizedText
+    .split('/')
+    .map((seg) =>
+      encodeURIComponent(seg).replace(/%5B/gi, '[').replace(/%5D/gi, ']'),
+    )
+    .join('/');
+
+  if (parsed.search && parsed.search.length > 1) {
+    const rawPairs = parsed.search.slice(1).split('&').filter(Boolean);
+    parsed.search = '';
+    const rebuiltPairs: string[] = [];
+    for (const pair of rawPairs) {
+      const eqIdx = pair.indexOf('=');
+      const rawK = eqIdx >= 0 ? pair.slice(0, eqIdx) : pair;
+      const rawV = eqIdx >= 0 ? pair.slice(eqIdx + 1) : '';
+      const kScrub = scrubUrlComponentTwoPass(percentDecodeMultiPass(rawK));
+      const vScrub = scrubUrlComponentTwoPass(percentDecodeMultiPass(rawV));
+      redactedSpans.push(...kScrub.redactedSpans, ...vScrub.redactedSpans);
+      const encK = encodeURIComponent(kScrub.sanitizedText);
+      const encV = encodeURIComponent(vScrub.sanitizedText);
+      rebuiltPairs.push(eqIdx >= 0 ? `${encK}=${encV}` : encK);
+    }
+    if (rebuiltPairs.length > 0) {
+      parsed.search = `?${rebuiltPairs.join('&')}`;
+    }
+  }
+
+  if (parsed.hash) {
+    const rawHash = percentDecodeMultiPass(parsed.hash.slice(1));
+    const hashScrub = scrubUrlComponentTwoPass(rawHash);
+    redactedSpans.push(...hashScrub.redactedSpans);
+    parsed.hash = hashScrub.sanitizedText ? `#${encodeURIComponent(hashScrub.sanitizedText)}` : '';
+  }
+
+  const sanitizedUrl = parsed.toString();
+  assertZeroPiiEgress(sanitizedUrl, redactedSpans);
+
+  return {
+    sanitizedText: sanitizedUrl,
+    redactedSpans,
+    redactionCount: redactedSpans.length,
+    isPdfUrl,
+  };
+}
+
+export function uint8ToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  if (typeof btoa === 'function') {
+    return btoa(binary);
+  }
+  return Buffer.from(bytes).toString('base64');
+}
+
 function base64ToUint8Array(b64: string): Uint8Array {
   const clean = b64.replace(/\s+/g, '');
   if (typeof atob === 'function') {
@@ -118,6 +257,65 @@ function uint8ToLatin1(bytes: Uint8Array): string {
   return out;
 }
 
+export async function fetchAndScrubRemotePdfAirlock(
+  rawUrl: string,
+): Promise<PdfAirlockInspectionResult & { urlRedactedSpans: string[]; urlRedactionCount: number }> {
+  const urlScrub = sanitizeExternalUrlForAirlock(rawUrl);
+  let res: Response;
+  try {
+    res = await fetch(rawUrl.trim(), { credentials: 'omit' });
+  } catch {
+    throw new PdfAirlockExtractionError(
+      'PDF Airlock blocked egress: external .pdf URL could not be fetched locally (CORS/network Fail-Closed). Download and attach the PDF file directly.',
+    );
+  }
+  if (!res.ok) {
+    throw new PdfAirlockExtractionError(
+      `PDF Airlock blocked egress: external .pdf URL returned HTTP ${res.status} (Fail-Closed).`,
+    );
+  }
+  const rawBytes = new Uint8Array(await res.arrayBuffer());
+  if (rawBytes.byteLength > 8 * 1024 * 1024) {
+    throw new PdfAirlockExtractionError(
+      'PDF Airlock blocked egress: external .pdf exceeds 8 MB local inspection limit (Fail-Closed).',
+    );
+  }
+  const pdfAudit = inspectAndScrubPdfPayload(uint8ToBase64(rawBytes));
+  return {
+    ...pdfAudit,
+    urlRedactedSpans: urlScrub.redactedSpans,
+    urlRedactionCount: urlScrub.redactionCount,
+  };
+}
+
+/**
+ * Probes an extensionless external URL: if CORS-accessible and serving `application/pdf` or `%PDF-`,
+ * enforces local `inspectAndScrubPdfPayload` Fail-Closed; returns `null` on normal HTML or CORS-opaque pages.
+ */
+export async function probeExtensionlessUrlForPdfAirlock(
+  rawUrl: string,
+): Promise<PdfAirlockInspectionResult | null> {
+  let res: Response;
+  try {
+    res = await fetch(rawUrl.trim(), { credentials: 'omit' });
+  } catch {
+    return null;
+  }
+  if (!res.ok) return null;
+  const contentType = res.headers?.get('content-type') ?? '';
+  const rawBytes = new Uint8Array(await res.arrayBuffer());
+  const headLatin = uint8ToLatin1(rawBytes.subarray(0, Math.min(rawBytes.length, 1024)));
+  if (!/application\/pdf/i.test(contentType) && !headLatin.includes('%PDF-')) {
+    return null;
+  }
+  if (rawBytes.byteLength > 8 * 1024 * 1024) {
+    throw new PdfAirlockExtractionError(
+      'PDF Airlock blocked egress: external PDF response exceeds 8 MB local inspection limit (Fail-Closed).',
+    );
+  }
+  return inspectAndScrubPdfPayload(uint8ToBase64(rawBytes));
+}
+
 function decodeAsciiHexBytes(src: Uint8Array): Uint8Array {
   const hexChars: number[] = [];
   for (let i = 0; i < src.length; i++) {
@@ -137,6 +335,80 @@ function decodeAsciiHexBytes(src: Uint8Array): Uint8Array {
     out[i] = parseInt(pair, 16);
   }
   return out;
+}
+
+function decodeAscii85Bytes(src: Uint8Array): Uint8Array {
+  let start = 0;
+  for (let i = 0; i < Math.min(src.length - 1, 16); i++) {
+    if (src[i] === 0x3c && src[i + 1] === 0x7e) {
+      start = i + 2;
+      break;
+    }
+  }
+
+  const out: number[] = [];
+  const tuple = [0, 0, 0, 0, 0];
+  let count = 0;
+
+  for (let i = start; i < src.length; i++) {
+    const b = src[i];
+    if (b === 0x7e && src[i + 1] === 0x3e) break; // `~>` EOD
+    if (b === 0x00 || b === 0x09 || b === 0x0a || b === 0x0c || b === 0x0d || b === 0x20) {
+      continue;
+    }
+    if (b === 0x7a) {
+      // `z` -> four zero bytes
+      if (count !== 0) {
+        throw new PdfAirlockExtractionError(
+          'PDF Airlock blocked egress: invalid mid-tuple z in /ASCII85Decode stream (Fail-Closed).',
+        );
+      }
+      out.push(0, 0, 0, 0);
+      continue;
+    }
+    if (b < 0x21 || b > 0x75) {
+      throw new PdfAirlockExtractionError(
+        'PDF Airlock blocked egress: invalid byte in /ASCII85Decode stream (Fail-Closed).',
+      );
+    }
+    tuple[count++] = b - 33;
+    if (count === 5) {
+      const val =
+        tuple[0] * 52200625 +
+        tuple[1] * 614125 +
+        tuple[2] * 7225 +
+        tuple[3] * 85 +
+        tuple[4];
+      if (val > 0xffffffff) {
+        throw new PdfAirlockExtractionError(
+          'PDF Airlock blocked egress: /ASCII85Decode tuple overflow (Fail-Closed).',
+        );
+      }
+      out.push((val >>> 24) & 0xff, (val >>> 16) & 0xff, (val >>> 8) & 0xff, val & 0xff);
+      count = 0;
+    }
+  }
+
+  if (count === 1) {
+    throw new PdfAirlockExtractionError(
+      'PDF Airlock blocked egress: truncated /ASCII85Decode stream (Fail-Closed).',
+    );
+  }
+  if (count >= 2) {
+    for (let k = count; k < 5; k++) tuple[k] = 84; // pad with 'u'
+    const val =
+      tuple[0] * 52200625 +
+      tuple[1] * 614125 +
+      tuple[2] * 7225 +
+      tuple[3] * 85 +
+      tuple[4];
+    const emitBytes = count - 1;
+    for (let j = 0; j < emitBytes; j++) {
+      out.push((val >>> (24 - j * 8)) & 0xff);
+    }
+  }
+
+  return new Uint8Array(out);
 }
 
 function undoPngPredictor(raw: Uint8Array, columns: number): Uint8Array {
@@ -197,34 +469,130 @@ function inflatePdfStream(streamBytes: Uint8Array): Uint8Array | null {
   return null;
 }
 
-interface PdfDecodeState {
-  toUnicodeMap: Map<number, string>;
-  hasIdentityH: boolean;
-  sawUnmappedTwoByteGlyphs: boolean;
+function extractFilterPipeline(dict: string): string[] {
+  const arrMatch = dict.match(/\/Filter\s*\[([\s\S]*?)\]/);
+  if (arrMatch) {
+    const names: string[] = [];
+    const nameRe = /\/([A-Za-z0-9]+)/g;
+    let m: RegExpExecArray | null;
+    while ((m = nameRe.exec(arrMatch[1])) !== null) {
+      names.push(m[1]);
+    }
+    return names;
+  }
+  const singleMatch = dict.match(/\/Filter\s*\/([A-Za-z0-9]+)/);
+  return singleMatch ? [singleMatch[1]] : [];
 }
 
-function decodeUtf16BeUnits(hexClean: string): string {
+function applyStreamFilters(
+  rawPayload: Uint8Array,
+  dict: string,
+): { decoded: Uint8Array; didDecompress: boolean } {
+  const filters = extractFilterPipeline(dict);
+  if (
+    filters.length === 0 &&
+    /\/(?:LZWDecode|LZW|RunLengthDecode|RL|Crypt)\b/.test(dict)
+  ) {
+    throw new PdfAirlockExtractionError(
+      'PDF Airlock blocked egress: PDF stream uses unsupported compression filter (Fail-Closed).',
+    );
+  }
+
+  let cur = rawPayload;
+  let didDecompress = false;
+
+  for (const f of filters) {
+    if (f === 'ASCIIHexDecode' || f === 'AHx') {
+      cur = decodeAsciiHexBytes(cur);
+    } else if (f === 'ASCII85Decode' || f === 'A85') {
+      cur = decodeAscii85Bytes(cur);
+      didDecompress = true;
+    } else if (f === 'FlateDecode' || f === 'Fl') {
+      const inflated = inflatePdfStream(cur);
+      if (!inflated) {
+        throw new PdfAirlockExtractionError(
+          'PDF Airlock blocked egress: corrupt or undecodable /FlateDecode stream (Fail-Closed).',
+        );
+      }
+      const predMatch = dict.match(/\/Predictor\s+(\d+)/);
+      const colMatch = dict.match(/\/Columns\s+(\d+)/);
+      const predictor = predMatch ? Number(predMatch[1]) : 1;
+      const columns = colMatch ? Number(colMatch[1]) : 0;
+      cur = predictor >= 10 && columns > 0 ? undoPngPredictor(inflated, columns) : inflated;
+      didDecompress = true;
+    } else {
+      throw new PdfAirlockExtractionError(
+        `PDF Airlock blocked egress: unsupported PDF stream filter /${f} (Fail-Closed).`,
+      );
+    }
+  }
+
+  return { decoded: cur, didDecompress };
+}
+
+interface FontCMapInfo {
+  map: Map<number, string>;
+  codeByteWidth: 1 | 2;
+}
+
+interface ResolvedFontInfo {
+  isTwoByteCid: boolean;
+  isDescendantCidFont: boolean;
+  hasStandardAsciiEncoding: boolean;
+  toUnicodeObjId: number | null;
+}
+
+interface PdfDecodeState {
+  cmapsByObjId: Map<number, FontCMapInfo>;
+  singleFallbackCMap: FontCMapInfo | null;
+  hasConflictingCMaps: boolean;
+  hasGlobalIdentityH: boolean;
+  sawUnmappedGlyphs: boolean;
+}
+
+function decodeUtf16BeUnits(hexRaw: string): string {
+  const hexClean = hexRaw.replace(/\s+/g, '');
   let out = '';
   for (let i = 0; i + 3 < hexClean.length; i += 4) {
     const code = parseInt(hexClean.slice(i, i + 4), 16);
     if (code > 0 && code !== 0xfeff) {
-      out += String.fromCodePoint(code);
+      out += String.fromCharCode(code);
     }
   }
   return out;
 }
 
-function parseToUnicodeCMap(cmapLatin: string, targetMap: Map<number, string>): void {
+function parseToUnicodeCMapInfo(cmapLatin: string): FontCMapInfo {
+  const map = new Map<number, string>();
+  let sawTwoByteCodes = false;
+  let sawOneByteCodes = false;
+
+  const csMatch = cmapLatin.match(/begincodespacerange([\s\S]*?)endcodespacerange/);
+  if (csMatch) {
+    const hexRe = /<([0-9A-Fa-f\s]+)>/g;
+    let hm: RegExpExecArray | null;
+    while ((hm = hexRe.exec(csMatch[1])) !== null) {
+      const clean = hm[1].replace(/\s+/g, '');
+      if (clean.length >= 4) sawTwoByteCodes = true;
+      else if (clean.length === 2) sawOneByteCodes = true;
+    }
+  }
+
   const bfcharRe = /beginbfchar([\s\S]*?)endbfchar/g;
   let block: RegExpExecArray | null;
   while ((block = bfcharRe.exec(cmapLatin)) !== null) {
-    const pairRe = /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g;
+    const pairRe = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g;
     let m: RegExpExecArray | null;
     while ((m = pairRe.exec(block[1])) !== null) {
-      const srcCode = parseInt(m[1], 16);
-      const dstStr = m[2].length >= 4 ? decodeUtf16BeUnits(m[2]) : String.fromCharCode(parseInt(m[2], 16));
+      const srcHex = m[1].replace(/\s+/g, '');
+      const dstHex = m[2].replace(/\s+/g, '');
+      if (srcHex.length >= 3) sawTwoByteCodes = true;
+      else sawOneByteCodes = true;
+      const srcCode = parseInt(srcHex, 16);
+      const dstStr =
+        dstHex.length >= 4 ? decodeUtf16BeUnits(dstHex) : String.fromCharCode(parseInt(dstHex, 16));
       if (Number.isFinite(srcCode) && dstStr) {
-        targetMap.set(srcCode, dstStr);
+        map.set(srcCode, dstStr);
       }
     }
   }
@@ -232,38 +600,55 @@ function parseToUnicodeCMap(cmapLatin: string, targetMap: Map<number, string>): 
   const bfrangeRe = /beginbfrange([\s\S]*?)endbfrange/g;
   while ((block = bfrangeRe.exec(cmapLatin)) !== null) {
     const rangeLineRe =
-      /<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[([\s\S]*?)\])/g;
+      /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s*(?:<([0-9A-Fa-f\s]+)>|\[([\s\S]*?)\])/g;
     let m: RegExpExecArray | null;
     while ((m = rangeLineRe.exec(block[1])) !== null) {
-      const lo = parseInt(m[1], 16);
-      const hi = parseInt(m[2], 16);
+      const loHex = m[1].replace(/\s+/g, '');
+      const hiHex = m[2].replace(/\s+/g, '');
+      if (loHex.length >= 3) sawTwoByteCodes = true;
+      else sawOneByteCodes = true;
+      const lo = parseInt(loHex, 16);
+      const hi = parseInt(hiHex, 16);
       if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi < lo || hi - lo > 4096) continue;
       if (m[3] !== undefined) {
-        const baseTarget = parseInt(m[3], 16);
-        for (let code = lo; code <= hi; code++) {
-          const cp = baseTarget + (code - lo);
-          if (cp > 0) targetMap.set(code, String.fromCodePoint(cp));
+        const dstClean = m[3].replace(/\s+/g, '');
+        if (dstClean.length > 4) {
+          // Multi-UTF16BE ligature target (ISO 32000-1 §9.10.3: increment final 16-bit unit)
+          const prefix = decodeUtf16BeUnits(dstClean.slice(0, -4));
+          const baseLast = parseInt(dstClean.slice(-4), 16);
+          for (let code = lo; code <= hi; code++) {
+            const unit = (baseLast + (code - lo)) & 0xffff;
+            map.set(code, prefix + String.fromCharCode(unit));
+          }
+        } else {
+          const baseTarget = parseInt(dstClean, 16);
+          for (let code = lo; code <= hi; code++) {
+            const cp = baseTarget + (code - lo);
+            if (cp > 0 && cp <= 0x10ffff) map.set(code, String.fromCodePoint(cp));
+          }
         }
       } else if (m[4] !== undefined) {
-        const itemRe = /<([0-9A-Fa-f]+)>/g;
+        const itemRe = /<([0-9A-Fa-f\s]+)>/g;
         let item: RegExpExecArray | null;
         let offset = 0;
         while ((item = itemRe.exec(m[4])) !== null && lo + offset <= hi) {
+          const itemClean = item[1].replace(/\s+/g, '');
           const dst =
-            item[1].length >= 4
-              ? decodeUtf16BeUnits(item[1])
-              : String.fromCharCode(parseInt(item[1], 16));
-          if (dst) targetMap.set(lo + offset, dst);
+            itemClean.length >= 4
+              ? decodeUtf16BeUnits(itemClean)
+              : String.fromCharCode(parseInt(itemClean, 16));
+          if (dst) map.set(lo + offset, dst);
           offset++;
         }
       }
     }
   }
+
+  const codeByteWidth: 1 | 2 = sawTwoByteCodes || !sawOneByteCodes ? 2 : 1;
+  return { map, codeByteWidth };
 }
 
 function decodePossibleUtf16Be(latin: string): string {
-  // Strictly obey PDF 1.7 §7.9.2.2: UTF-16BE strings MUST start with explicit 0xFE 0xFF BOM.
-  // Never guess UTF-16BE on BOM-less 0x00XX bytes (which are 2-byte Identity-H CIDs/GIDs).
   if (latin.length >= 4 && latin.charCodeAt(0) === 0xfe && latin.charCodeAt(1) === 0xff) {
     let utf = '';
     for (let i = 2; i + 1 < latin.length; i += 2) {
@@ -275,26 +660,116 @@ function decodePossibleUtf16Be(latin: string): string {
   return latin;
 }
 
-function mapTwoByteCidBytes(bytes: Uint8Array, state: PdfDecodeState): string {
-  if (state.toUnicodeMap.size === 0) {
-    state.sawUnmappedTwoByteGlyphs = true;
+function resolveActiveCMap(
+  activeFont: ResolvedFontInfo | undefined,
+  state: PdfDecodeState,
+): FontCMapInfo | null {
+  if (activeFont) {
+    if (activeFont.toUnicodeObjId !== null) {
+      return state.cmapsByObjId.get(activeFont.toUnicodeObjId) ?? null;
+    }
+    if (activeFont.isTwoByteCid && !state.hasConflictingCMaps) {
+      return state.singleFallbackCMap;
+    }
+    return null;
+  }
+  if (state.hasConflictingCMaps) {
+    return null;
+  }
+  return state.singleFallbackCMap;
+}
+
+function mapTwoByteCidBytes(
+  bytes: Uint8Array,
+  cmap: FontCMapInfo | null,
+  state: PdfDecodeState,
+): string {
+  if (!cmap) {
+    state.sawUnmappedGlyphs = true;
     return '';
   }
   let mapped = '';
   for (let i = 0; i + 1 < bytes.length; i += 2) {
     const cid = (bytes[i] << 8) | bytes[i + 1];
-    if (cid === 0) continue;
-    const ch = state.toUnicodeMap.get(cid);
-    if (ch === undefined) {
-      state.sawUnmappedTwoByteGlyphs = true;
-      return '';
+    const ch = cmap.map.get(cid);
+    if (ch !== undefined) {
+      mapped += ch;
+      continue;
     }
-    mapped += ch;
+    if (cid === 0) continue;
+    state.sawUnmappedGlyphs = true;
+    return '';
   }
   return mapped;
 }
 
-function decodePdfLiteralString(inner: string, state: PdfDecodeState): string {
+function mapOneByteSubsetBytes(
+  bytes: Uint8Array,
+  cmap: FontCMapInfo,
+  activeFont: ResolvedFontInfo | undefined,
+  state: PdfDecodeState,
+): string {
+  let mapped = '';
+  for (let i = 0; i < bytes.length; i++) {
+    const code = bytes[i];
+    const ch = cmap.map.get(code);
+    if (ch !== undefined) {
+      mapped += ch;
+    } else if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) {
+      mapped += String.fromCharCode(code);
+    } else if (activeFont?.hasStandardAsciiEncoding && code >= 0x21 && code <= 0x7e) {
+      mapped += String.fromCharCode(code);
+    } else {
+      state.sawUnmappedGlyphs = true;
+      return '';
+    }
+  }
+  return mapped;
+}
+
+function decodeRawBytesWithActiveFont(
+  bytes: Uint8Array,
+  activeFont: ResolvedFontInfo | undefined,
+  state: PdfDecodeState,
+): string {
+  let hasNullByte = false;
+  let hasControlGlyphIndex = false;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b === 0) hasNullByte = true;
+    else if (b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d) hasControlGlyphIndex = true;
+  }
+
+  const cmap = resolveActiveCMap(activeFont, state);
+  if (cmap?.codeByteWidth === 1) {
+    return mapOneByteSubsetBytes(bytes, cmap, activeFont, state);
+  }
+  if (
+    (hasNullByte ||
+      activeFont?.isTwoByteCid ||
+      cmap?.codeByteWidth === 2 ||
+      (!activeFont && state.hasGlobalIdentityH)) &&
+    bytes.length % 2 === 0
+  ) {
+    return mapTwoByteCidBytes(bytes, cmap, state);
+  }
+  if (hasControlGlyphIndex) {
+    state.sawUnmappedGlyphs = true;
+    return '';
+  }
+
+  let latin = '';
+  for (let i = 0; i < bytes.length; i++) {
+    latin += String.fromCharCode(bytes[i]);
+  }
+  return latin;
+}
+
+function decodePdfLiteralString(
+  inner: string,
+  activeFont: ResolvedFontInfo | undefined,
+  state: PdfDecodeState,
+): string {
   let out = '';
   for (let i = 0; i < inner.length; i++) {
     const ch = inner[i];
@@ -323,52 +798,35 @@ function decodePdfLiteralString(inner: string, state: PdfDecodeState): string {
   if (out.length >= 4 && out.charCodeAt(0) === 0xfe && out.charCodeAt(1) === 0xff) {
     return decodePossibleUtf16Be(out);
   }
-  if (out.includes('\x00') && out.length % 2 === 0) {
-    const rawBytes = new Uint8Array(out.length);
-    for (let i = 0; i < out.length; i++) {
-      rawBytes[i] = out.charCodeAt(i) & 0xff;
-    }
-    return mapTwoByteCidBytes(rawBytes, state);
+
+  const rawBytes = new Uint8Array(out.length);
+  for (let i = 0; i < out.length; i++) {
+    rawBytes[i] = out.charCodeAt(i) & 0xff;
   }
-  return out;
+  return decodeRawBytesWithActiveFont(rawBytes, activeFont, state);
 }
 
-function decodePdfHexToken(hexRaw: string, state: PdfDecodeState): string {
+function decodePdfHexToken(
+  hexRaw: string,
+  activeFont: ResolvedFontInfo | undefined,
+  state: PdfDecodeState,
+): string {
   const clean = hexRaw.replace(/[^0-9A-Fa-f]/g, '');
   if (clean.length < 2) return '';
   const padded = clean.length % 2 === 1 ? clean + '0' : clean;
 
-  // Explicit UTF-16BE BOM (<FEFF...>)
   if (padded.length >= 8 && /^feff/i.test(padded)) {
     return decodeUtf16BeUnits(padded.slice(4));
   }
 
   const byteCount = padded.length / 2;
-  let hasNullByte = false;
   const bytes = new Uint8Array(byteCount);
   for (let i = 0; i < byteCount; i++) {
-    const b = parseInt(padded.slice(i * 2, i * 2 + 2), 16);
-    if (b === 0) hasNullByte = true;
-    bytes[i] = b;
+    bytes[i] = parseInt(padded.slice(i * 2, i * 2 + 2), 16);
   }
-
-  // 2-byte CID / Identity-H glyph index stream (<00410042...> or /Identity-H font)
-  if ((hasNullByte || state.hasIdentityH) && byteCount % 2 === 0) {
-    return mapTwoByteCidBytes(bytes, state);
-  }
-
-  let bytesLatin = '';
-  for (let i = 0; i < byteCount; i++) {
-    bytesLatin += String.fromCharCode(bytes[i]);
-  }
-  return bytesLatin;
+  return decodeRawBytesWithActiveFont(bytes, activeFont, state);
 }
 
-/**
- * Upper-bound glyph advance across standard proportional & monospace PDF fonts (Helvetica / Courier),
- * ensuring mid-token `Td`/`Tm` splits (`123-` + `45-6789`, `alex.rivera@ex` + `ample.com`) join seamlessly
- * while multi-space column jumps still receive a word separator.
- */
 function estimateMaxTightPdfWidth(text: string, fontSize: number): number {
   let emSum = 0;
   for (let i = 0; i < text.length; i++) {
@@ -384,16 +842,240 @@ function estimateMaxTightPdfWidth(text: string, fontSize: number): number {
   return emSum * fontSize;
 }
 
+type PdfToken =
+  | { kind: 'str'; raw: string }
+  | { kind: 'hex'; raw: string }
+  | { kind: 'name'; value: string }
+  | { kind: 'num'; value: number }
+  | { kind: 'arr'; items: PdfToken[] }
+  | { kind: 'op'; value: string };
+
+function isPdfDelimiterOrSpace(code: number): boolean {
+  return (
+    code === 0x00 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0c ||
+    code === 0x0d ||
+    code === 0x20 ||
+    code === 0x28 || // (
+    code === 0x29 || // )
+    code === 0x3c || // <
+    code === 0x3e || // >
+    code === 0x5b || // [
+    code === 0x5d || // ]
+    code === 0x2f || // /
+    code === 0x25 // %
+  );
+}
+
 /**
- * Extracts text in exact PDF content-stream order across `BT`/`ET`, `Tf`, `Td`/`TD`, `Tm`, `T*`,
- * `[...] TJ`, and `Tj`/`'`/`"`, stitching adjacent same-line `Tj` tokens (such as `(alex.rivera@) Tj 42 0 Td (example.com) Tj`)
- * without inserting artificial spaces that would break PII scrubbing.
+ * ISO 32000-1 §7.2 & §7.3.4.2 compliant PDF content-stream lexical tokenizer.
+ * Preserves arbitrary-depth unescaped balanced parentheses `(ten (10) days)` inside `(...)`
+ * and `[...]` arrays while cleanly skipping `%` comments and `<< ... >>` inline dictionaries.
  */
-function extractPageTextOperators(contentLatin: string, state: PdfDecodeState): string {
-  const opRe =
-    /\b(BT|ET)\b|\b(T\*)(?![A-Za-z0-9])|\/[^\s/<>[\]()]+?\s+(-?\d+(?:\.\d+)?)\s+Tf\b|(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+Tm\b|(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+T[dD]\b|\[([\s\S]{1,4000}?)\]\s*TJ\b|(?:\(((?:\\[\s\S]|[^\\()])*)\)|<([0-9A-Fa-f\s]+)>)\s*(Tj|'|")(?![A-Za-z])/g;
+function tokenizePdfContentStream(src: string): PdfToken[] {
+  const tokens: PdfToken[] = [];
+  let i = 0;
+  const n = src.length;
+
+  const readBalancedLiteral = (): string => {
+    i++; // skip opening `(`
+    let depth = 1;
+    let raw = '';
+    while (i < n && depth > 0) {
+      const ch = src[i];
+      if (ch === '\\') {
+        raw += ch;
+        i++;
+        if (i < n) {
+          raw += src[i];
+          i++;
+        }
+        continue;
+      }
+      if (ch === '(') {
+        depth++;
+        raw += ch;
+        i++;
+        continue;
+      }
+      if (ch === ')') {
+        depth--;
+        i++;
+        if (depth > 0) raw += ')';
+        continue;
+      }
+      raw += ch;
+      i++;
+    }
+    return raw;
+  };
+
+  const skipInlineDict = (): void => {
+    i += 2; // skip `<<`
+    let depth = 1;
+    while (i < n && depth > 0) {
+      const ch = src[i];
+      if (ch === '%') {
+        while (i < n && src[i] !== '\n' && src[i] !== '\r') i++;
+        continue;
+      }
+      if (ch === '(') {
+        readBalancedLiteral();
+        continue;
+      }
+      if (ch === '<' && src[i + 1] === '<') {
+        depth++;
+        i += 2;
+        continue;
+      }
+      if (ch === '>' && src[i + 1] === '>') {
+        depth--;
+        i += 2;
+        continue;
+      }
+      i++;
+    }
+  };
+
+  const readArray = (): PdfToken[] => {
+    i++; // skip `[`
+    const items: PdfToken[] = [];
+    while (i < n) {
+      const code = src.charCodeAt(i);
+      if (
+        code === 0x00 ||
+        code === 0x09 ||
+        code === 0x0a ||
+        code === 0x0c ||
+        code === 0x0d ||
+        code === 0x20
+      ) {
+        i++;
+        continue;
+      }
+      if (code === 0x5d) {
+        // `]`
+        i++;
+        break;
+      }
+      if (code === 0x25) {
+        while (i < n && src[i] !== '\n' && src[i] !== '\r') i++;
+        continue;
+      }
+      if (code === 0x28) {
+        items.push({ kind: 'str', raw: readBalancedLiteral() });
+        continue;
+      }
+      if (code === 0x3c && src[i + 1] !== '<') {
+        i++;
+        const start = i;
+        while (i < n && src[i] !== '>') i++;
+        const raw = src.slice(start, i);
+        if (i < n) i++;
+        items.push({ kind: 'hex', raw });
+        continue;
+      }
+      if (code === 0x3c && src[i + 1] === '<') {
+        skipInlineDict();
+        continue;
+      }
+      if (code === 0x5b) {
+        items.push({ kind: 'arr', items: readArray() });
+        continue;
+      }
+      if (code === 0x2f) {
+        i++;
+        const start = i;
+        while (i < n && !isPdfDelimiterOrSpace(src.charCodeAt(i))) i++;
+        items.push({ kind: 'name', value: src.slice(start, i) });
+        continue;
+      }
+      const start = i;
+      while (i < n && !isPdfDelimiterOrSpace(src.charCodeAt(i))) i++;
+      const word = src.slice(start, i);
+      const numVal = Number(word);
+      if (word.length > 0 && Number.isFinite(numVal)) {
+        items.push({ kind: 'num', value: numVal });
+      }
+    }
+    return items;
+  };
+
+  while (i < n) {
+    const code = src.charCodeAt(i);
+    if (
+      code === 0x00 ||
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0c ||
+      code === 0x0d ||
+      code === 0x20
+    ) {
+      i++;
+      continue;
+    }
+    if (code === 0x25) {
+      while (i < n && src[i] !== '\n' && src[i] !== '\r') i++;
+      continue;
+    }
+    if (code === 0x28) {
+      tokens.push({ kind: 'str', raw: readBalancedLiteral() });
+      continue;
+    }
+    if (code === 0x3c) {
+      if (src[i + 1] === '<') {
+        skipInlineDict();
+      } else {
+        i++;
+        const start = i;
+        while (i < n && src[i] !== '>') i++;
+        const raw = src.slice(start, i);
+        if (i < n) i++;
+        tokens.push({ kind: 'hex', raw });
+      }
+      continue;
+    }
+    if (code === 0x5b) {
+      tokens.push({ kind: 'arr', items: readArray() });
+      continue;
+    }
+    if (code === 0x2f) {
+      i++;
+      const start = i;
+      while (i < n && !isPdfDelimiterOrSpace(src.charCodeAt(i))) i++;
+      tokens.push({ kind: 'name', value: src.slice(start, i) });
+      continue;
+    }
+    if (code === 0x5d || code === 0x3e || code === 0x29) {
+      i++;
+      continue;
+    }
+    const start = i;
+    while (i < n && !isPdfDelimiterOrSpace(src.charCodeAt(i))) i++;
+    const word = src.slice(start, i);
+    if (!word) continue;
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(word)) {
+      tokens.push({ kind: 'num', value: Number(word) });
+    } else {
+      tokens.push({ kind: 'op', value: word });
+    }
+  }
+
+  return tokens;
+}
+
+function extractPageTextOperators(
+  contentLatin: string,
+  fontBindings: Map<string, ResolvedFontInfo>,
+  state: PdfDecodeState,
+): string {
+  const tokens = tokenizePdfContentStream(contentLatin);
+  const operands: PdfToken[] = [];
 
   let out = '';
+  let activeFontName = '';
   let tfSize = 10;
   let tmScale = 1;
   let lineX = 0;
@@ -451,9 +1133,17 @@ function extractPageTextOperators(contentLatin: string, state: PdfDecodeState): 
     pendingLineBreak = false;
   };
 
-  let m: RegExpExecArray | null;
-  while ((m = opRe.exec(contentLatin)) !== null) {
-    if (m[1] === 'BT' || m[1] === 'ET') {
+  for (const tok of tokens) {
+    if (tok.kind !== 'op') {
+      operands.push(tok);
+      if (operands.length > 16) operands.shift();
+      continue;
+    }
+
+    const op = tok.value;
+    const activeFont = activeFontName ? fontBindings.get(activeFontName) : undefined;
+
+    if (op === 'BT' || op === 'ET') {
       tmScale = 1;
       lineX = 0;
       lineY = 0;
@@ -462,107 +1152,95 @@ function extractPageTextOperators(contentLatin: string, state: PdfDecodeState): 
       if (hasDrawnOnLine) pendingLineBreak = true;
       hasDrawnOnLine = false;
       movedHorizontally = false;
-      continue;
-    }
-    if (m[2] === 'T*') {
+    } else if (op === 'T*') {
       pendingLineBreak = true;
       movedHorizontally = false;
-      continue;
-    }
-    if (m[3] !== undefined) {
-      const parsed = Math.abs(Number(m[3]));
-      if (parsed > 0) tfSize = parsed;
-      continue;
-    }
-    if (m[4] !== undefined) {
-      const a = Number(m[4]);
-      const b = Number(m[5]);
-      const e = Number(m[8]);
-      const f = Number(m[9]);
+    } else if (op === 'Tf') {
+      const sizeTok = operands[operands.length - 1];
+      const nameTok = operands[operands.length - 2];
+      if (nameTok?.kind === 'name') activeFontName = nameTok.value;
+      if (sizeTok?.kind === 'num' && Math.abs(sizeTok.value) > 0) {
+        tfSize = Math.abs(sizeTok.value);
+      }
+    } else if (op === 'Tm' && operands.length >= 6) {
+      const base = operands.length - 6;
+      const numAt = (idx: number, def = 0): number => {
+        const tokAt = operands[idx];
+        return tokAt?.kind === 'num' ? tokAt.value : def;
+      };
+      const a = numAt(base, 1);
+      const b = numAt(base + 1, 0);
+      const e = numAt(base + 4, 0);
+      const f = numAt(base + 5, 0);
       const scale = Math.hypot(a, b);
       if (scale > 0) tmScale = scale;
       updatePositionOrLineBreak(e, f, Math.max(4, tfSize * tmScale));
-      continue;
-    }
-    if (m[10] !== undefined) {
-      const tx = Number(m[10]) * tmScale;
-      const ty = Number(m[11]) * tmScale;
-      updatePositionOrLineBreak(lineX + tx, lineY + ty, Math.max(4, tfSize * tmScale));
-      continue;
-    }
-    if (m[12] !== undefined) {
-      const body = m[12];
-      const effSize = Math.max(4, tfSize * tmScale);
-      const tokenRe = /\((?:\\[\s\S]|[^\\()])*\)|<([0-9A-Fa-f\s]+)>|(-?\d+(?:\.\d+)?)/g;
-      let line = '';
-      let kernAdvancePx = 0;
-      let tk: RegExpExecArray | null;
-      while ((tk = tokenRe.exec(body)) !== null) {
-        if (tk[0].startsWith('(')) {
-          line += decodePdfLiteralString(tk[0].slice(1, -1), state);
-        } else if (tk[1] !== undefined) {
-          line += decodePdfHexToken(tk[1], state);
-        } else if (tk[2] !== undefined) {
-          const kern = Number(tk[2]);
-          kernAdvancePx += (-kern / 1000) * effSize;
-          if (kern <= -140) {
-            line += ' ';
-            kernAdvancePx -= 0.32 * effSize;
+    } else if ((op === 'Td' || op === 'TD') && operands.length >= 2) {
+      const txTok = operands[operands.length - 2];
+      const tyTok = operands[operands.length - 1];
+      if (txTok?.kind === 'num' && tyTok?.kind === 'num') {
+        const tx = txTok.value * tmScale;
+        const ty = tyTok.value * tmScale;
+        updatePositionOrLineBreak(lineX + tx, lineY + ty, Math.max(4, tfSize * tmScale));
+      }
+    } else if (op === 'TJ') {
+      const arrTok = operands[operands.length - 1];
+      if (arrTok?.kind === 'arr') {
+        const effSize = Math.max(4, tfSize * tmScale);
+        let line = '';
+        let kernAdvancePx = 0;
+        for (const item of arrTok.items) {
+          if (item.kind === 'str') {
+            line += decodePdfLiteralString(item.raw, activeFont, state);
+          } else if (item.kind === 'hex') {
+            line += decodePdfHexToken(item.raw, activeFont, state);
+          } else if (item.kind === 'num') {
+            kernAdvancePx += (-item.value / 1000) * effSize;
+            if (item.value <= -140) {
+              line += ' ';
+              kernAdvancePx -= 0.32 * effSize;
+            }
           }
         }
+        if (line) appendSegment(line, kernAdvancePx);
       }
-      if (line) {
-        appendSegment(line, kernAdvancePx);
-      }
-      continue;
-    }
-    if (m[15] !== undefined) {
-      const op = m[15];
+    } else if (op === 'Tj' || op === "'" || op === '"') {
       if (op === "'" || op === '"') {
         pendingLineBreak = true;
         movedHorizontally = false;
       }
-      const seg =
-        m[13] !== undefined
-          ? decodePdfLiteralString(m[13], state)
-          : m[14] !== undefined
-            ? decodePdfHexToken(m[14], state)
-            : '';
-      if (seg) {
-        appendSegment(seg);
+      const strTok = operands[operands.length - 1];
+      if (strTok?.kind === 'str') {
+        const seg = decodePdfLiteralString(strTok.raw, activeFont, state);
+        if (seg) appendSegment(seg);
+      } else if (strTok?.kind === 'hex') {
+        const seg = decodePdfHexToken(strTok.raw, activeFont, state);
+        if (seg) appendSegment(seg);
       }
     }
+
+    operands.length = 0;
   }
 
   return out.trim();
 }
 
 /**
- * Isolates the complete outer `<< ... >>` stream dictionary right before `stream`,
- * balancing nested `<< ... >>` sub-dictionaries while ignoring PDF `%` comments,
- * `(...)` literal strings, and `<...>` hex strings per ISO 32000-1 §7.2.
+ * Extracts balanced `<< ... >>` dictionaries while ignoring `%` comments,
+ * balanced `(...)` literal strings, and `<...>` hex strings per ISO 32000-1 §7.2.
  */
-function isolateStreamDictionary(rawLatin: string, streamIndex: number): string {
-  const prevEndObj = rawLatin.lastIndexOf('endobj', streamIndex);
-  const afterPrevObj =
-    prevEndObj >= 0 ? rawLatin.slice(prevEndObj + 6, streamIndex) : rawLatin.slice(0, streamIndex);
-
+function extractBalancedPdfDictAt(src: string, openIdx: number): { dict: string; endIdx: number } | null {
+  if (src[openIdx] !== '<' || src[openIdx + 1] !== '<') return null;
   let depth = 0;
   let inParen = 0;
   let inHexStr = false;
-  let currentOuterStart = -1;
-  let lastCompleteDict = '';
 
-  for (let i = 0; i < afterPrevObj.length; i++) {
-    const ch = afterPrevObj[i];
+  for (let i = openIdx; i < src.length; i++) {
+    const ch = src[i];
     if (inParen > 0) {
-      if (ch === '\\') {
-        i++;
-      } else if (ch === '(') {
-        inParen++;
-      } else if (ch === ')') {
-        inParen--;
-      }
+      if (ch === '\\') i++;
+      else if (ch === '(') inParen++;
+      else if (ch === ')') inParen--;
       continue;
     }
     if (inHexStr) {
@@ -570,9 +1248,7 @@ function isolateStreamDictionary(rawLatin: string, streamIndex: number): string 
       continue;
     }
     if (ch === '%') {
-      while (i + 1 < afterPrevObj.length && afterPrevObj[i + 1] !== '\n' && afterPrevObj[i + 1] !== '\r') {
-        i++;
-      }
+      while (i + 1 < src.length && src[i + 1] !== '\n' && src[i + 1] !== '\r') i++;
       continue;
     }
     if (ch === '(') {
@@ -580,8 +1256,7 @@ function isolateStreamDictionary(rawLatin: string, streamIndex: number): string 
       continue;
     }
     if (ch === '<') {
-      if (afterPrevObj[i + 1] === '<') {
-        if (depth === 0) currentOuterStart = i;
+      if (src[i + 1] === '<') {
         depth++;
         i++;
       } else {
@@ -589,20 +1264,178 @@ function isolateStreamDictionary(rawLatin: string, streamIndex: number): string 
       }
       continue;
     }
-    if (ch === '>' && afterPrevObj[i + 1] === '>' && depth > 0) {
+    if (ch === '>' && src[i + 1] === '>' && depth > 0) {
       depth--;
       i++;
-      if (depth === 0 && currentOuterStart >= 0) {
-        lastCompleteDict = afterPrevObj.slice(currentOuterStart, i + 1);
-        currentOuterStart = -1;
+      if (depth === 0) {
+        return { dict: src.slice(openIdx, i + 1), endIdx: i + 1 };
       }
     }
   }
+  return { dict: src.slice(openIdx), endIdx: src.length };
+}
 
-  if (lastCompleteDict) return lastCompleteDict;
-  if (currentOuterStart >= 0) return afterPrevObj.slice(currentOuterStart);
-  const firstOpen = afterPrevObj.indexOf('<<');
-  return firstOpen >= 0 ? afterPrevObj.slice(firstOpen) : afterPrevObj;
+function isolateStreamDictionary(rawLatin: string, streamIndex: number): string {
+  const prevEndObj = rawLatin.lastIndexOf('endobj', streamIndex);
+  const afterPrevObj =
+    prevEndObj >= 0 ? rawLatin.slice(prevEndObj + 6, streamIndex) : rawLatin.slice(0, streamIndex);
+
+  let lastDict = '';
+  for (let i = 0; i < afterPrevObj.length - 1; i++) {
+    const ch = afterPrevObj[i];
+    if (ch === '%') {
+      while (i + 1 < afterPrevObj.length && afterPrevObj[i + 1] !== '\n' && afterPrevObj[i + 1] !== '\r') {
+        i++;
+      }
+      continue;
+    }
+    if (ch === '(') {
+      let pDepth = 1;
+      i++;
+      while (i < afterPrevObj.length && pDepth > 0) {
+        if (afterPrevObj[i] === '\\') i += 2;
+        else {
+          if (afterPrevObj[i] === '(') pDepth++;
+          else if (afterPrevObj[i] === ')') pDepth--;
+          i++;
+        }
+      }
+      i--;
+      continue;
+    }
+    if (ch === '<' && afterPrevObj[i + 1] === '<') {
+      const parsed = extractBalancedPdfDictAt(afterPrevObj, i);
+      if (parsed) {
+        lastDict = parsed.dict;
+        i = parsed.endIdx - 1;
+      }
+    } else if (ch === '<') {
+      while (i + 1 < afterPrevObj.length && afterPrevObj[i + 1] !== '>') i++;
+    }
+  }
+
+  return lastDict || afterPrevObj;
+}
+
+function unpackObjStmDictionaries(
+  decodedObjStm: string,
+  outerDict: string,
+  targetObjDicts: Map<number, string>,
+): void {
+  const nMatch = outerDict.match(/\/N\s+(\d+)/);
+  const firstMatch = outerDict.match(/\/First\s+(\d+)/);
+  if (!nMatch || !firstMatch) return;
+  const count = Number(nMatch[1]);
+  const firstOffset = Number(firstMatch[1]);
+  if (count <= 0 || firstOffset <= 0 || firstOffset >= decodedObjStm.length) return;
+
+  const headerNums = decodedObjStm
+    .slice(0, firstOffset)
+    .trim()
+    .split(/\s+/)
+    .map((t) => Number(t));
+  const entries: Array<{ objId: number; absStart: number }> = [];
+  for (let idx = 0; idx < count && idx * 2 + 1 < headerNums.length; idx++) {
+    const objId = headerNums[idx * 2];
+    const relOff = headerNums[idx * 2 + 1];
+    if (Number.isFinite(objId) && Number.isFinite(relOff)) {
+      entries.push({ objId, absStart: firstOffset + relOff });
+    }
+  }
+  for (let k = 0; k < entries.length; k++) {
+    const start = entries[k].absStart;
+    const end = k + 1 < entries.length ? entries[k + 1].absStart : decodedObjStm.length;
+    if (start >= 0 && end > start) {
+      targetObjDicts.set(entries[k].objId, decodedObjStm.slice(start, end));
+    }
+  }
+}
+
+function parseFontInfoFromDict(dict: string): ResolvedFontInfo {
+  const tuMatch = dict.match(/\/ToUnicode\s+(\d+)\s+\d+\s+R\b/);
+  const isDescendantCidFont = /\/Subtype\s*\/CIDFontType[02]\b/.test(dict);
+  return {
+    isTwoByteCid: !isDescendantCidFont && /\/Identity-H\b|\/Subtype\s*\/Type0\b/.test(dict),
+    isDescendantCidFont,
+    hasStandardAsciiEncoding: /\/(?:WinAnsiEncoding|MacRomanEncoding|StandardEncoding)\b/.test(dict),
+    toUnicodeObjId: tuMatch ? Number(tuMatch[1]) : null,
+  };
+}
+
+function collectFontBindingsFromDict(
+  containerDict: string,
+  objDictById: Map<number, string>,
+  fontInfoByObjId: Map<number, ResolvedFontInfo>,
+  outBindings: Map<string, ResolvedFontInfo>,
+  visited = new Set<number>(),
+): void {
+  const resRefMatch = containerDict.match(/\/Resources\s+(\d+)\s+\d+\s+R\b/);
+  if (resRefMatch) {
+    const resId = Number(resRefMatch[1]);
+    if (!visited.has(resId) && objDictById.has(resId)) {
+      visited.add(resId);
+      collectFontBindingsFromDict(
+        objDictById.get(resId)!,
+        objDictById,
+        fontInfoByObjId,
+        outBindings,
+        visited,
+      );
+    }
+  }
+
+  const fontIndirectMatch = containerDict.match(/\/Font\s+(\d+)\s+\d+\s+R\b/);
+  const fontSubDicts: string[] = [];
+  if (fontIndirectMatch) {
+    const fDictObj = objDictById.get(Number(fontIndirectMatch[1]));
+    if (fDictObj) fontSubDicts.push(fDictObj);
+  }
+
+  let searchPos = 0;
+  while (searchPos < containerDict.length) {
+    const fIdx = containerDict.indexOf('/Font', searchPos);
+    if (fIdx < 0) break;
+    let after = fIdx + 5;
+    if (after < containerDict.length && /[A-Za-z0-9]/.test(containerDict[after])) {
+      // Skip `/FontDescriptor`, `/FontFile2`, `/FontBBox`, `/FontName`, etc.
+      searchPos = after;
+      continue;
+    }
+    while (after < containerDict.length && /\s/.test(containerDict[after])) after++;
+    if (containerDict[after] === '<' && containerDict[after + 1] === '<') {
+      const sub = extractBalancedPdfDictAt(containerDict, after);
+      if (sub) {
+        fontSubDicts.push(sub.dict);
+        searchPos = sub.endIdx;
+        continue;
+      }
+    }
+    searchPos = after;
+  }
+
+  for (const fSub of fontSubDicts) {
+    // 1. Indirect font references: `/F1 2 0 R`
+    const refRe = /\/([A-Za-z0-9_.+-]+)\s+(\d+)\s+\d+\s+R\b/g;
+    let m: RegExpExecArray | null;
+    while ((m = refRe.exec(fSub)) !== null) {
+      const fName = m[1];
+      const fObjId = Number(m[2]);
+      const resolved =
+        fontInfoByObjId.get(fObjId) ??
+        (objDictById.has(fObjId) ? parseFontInfoFromDict(objDictById.get(fObjId)!) : undefined);
+      if (resolved) outBindings.set(fName, resolved);
+    }
+    // 2. Inline font dictionaries: `/F1 << /Type /Font ... /ToUnicode 3 0 R >>`
+    const inlineRe = /\/([A-Za-z0-9_.+-]+)\s*<</g;
+    while ((m = inlineRe.exec(fSub)) !== null) {
+      const openPos = fSub.indexOf('<<', m.index);
+      const sub = openPos >= 0 ? extractBalancedPdfDictAt(fSub, openPos) : null;
+      if (sub) {
+        outBindings.set(m[1], parseFontInfoFromDict(sub.dict));
+        inlineRe.lastIndex = sub.endIdx;
+      }
+    }
+  }
 }
 
 export interface PdfAirlockInspectionResult {
@@ -612,11 +1445,6 @@ export interface PdfAirlockInspectionResult {
   decompressedStreamCount: number;
 }
 
-/**
- * Decompresses PDF content streams (`/FlateDecode` / `/ASCIIHexDecode`) locally via `fflate`,
- * scrubs all personal identifiers on-device, and FAILS CLOSED if the PDF is encrypted, uses
- * unsupported filters, or lacks extractable page text operators (e.g. scanned images).
- */
 export function inspectAndScrubPdfPayload(pdfBase64NoPrefix: string): PdfAirlockInspectionResult {
   const pdfBytes = base64ToUint8Array(pdfBase64NoPrefix);
   if (pdfBytes.length < 16) {
@@ -633,12 +1461,26 @@ export function inspectAndScrubPdfPayload(pdfBase64NoPrefix: string): PdfAirlock
     );
   }
 
-  const decodeState: PdfDecodeState = {
-    toUnicodeMap: new Map<number, string>(),
-    hasIdentityH: /\/Identity-H\b/.test(rawLatin),
-    sawUnmappedTwoByteGlyphs: false,
-  };
-  const candidateContentStreams: string[] = [];
+  const objDictById = new Map<number, string>();
+  const objHeaderRe = /(?:^|[\r\n\s])(\d+)\s+\d+\s+obj\b/g;
+  let objMatch: RegExpExecArray | null;
+  while ((objMatch = objHeaderRe.exec(rawLatin)) !== null) {
+    const id = Number(objMatch[1]);
+    const bodyStart = objMatch.index + objMatch[0].length;
+    const streamIdx = rawLatin.indexOf('stream', bodyStart);
+    const endObjIdx = rawLatin.indexOf('endobj', bodyStart);
+    const bound =
+      streamIdx >= 0 && (endObjIdx < 0 || streamIdx < endObjIdx)
+        ? streamIdx
+        : endObjIdx >= 0
+          ? endObjIdx
+          : Math.min(rawLatin.length, bodyStart + 4096);
+    objDictById.set(id, rawLatin.slice(bodyStart, bound));
+  }
+
+  const cmapsByObjId = new Map<number, FontCMapInfo>();
+  const candidateStreams: Array<{ objId: number | null; dict: string; decodedLatin: string }> = [];
+  let hasGlobalIdentityH = /\/Identity-H\b/.test(rawLatin);
   let decompressedStreamCount = 0;
 
   const streamMarkerRe = /stream(?:\r\n|\n|\r)/g;
@@ -648,9 +1490,13 @@ export function inspectAndScrubPdfPayload(pdfBase64NoPrefix: string): PdfAirlock
     const endIdx = rawLatin.indexOf('endstream', dataStart);
     if (endIdx < 0) break;
 
+    const prevEndObj = rawLatin.lastIndexOf('endobj', match.index);
+    const headerSlice =
+      prevEndObj >= 0 ? rawLatin.slice(prevEndObj + 6, match.index) : rawLatin.slice(0, match.index);
+    const ownerObjMatch = headerSlice.match(/(\d+)\s+\d+\s+obj\b/);
+    const ownerObjId = ownerObjMatch ? Number(ownerObjMatch[1]) : null;
     const dict = isolateStreamDictionary(rawLatin, match.index);
 
-    // Skip non-text binary/metadata streams (images, XMP XML metadata, XRef tables, font binaries)
     if (
       /\/Subtype\s*\/(?:Image|XML)\b|\/Type\s*\/(?:Metadata|XRef|FontDescriptor)\b|\/Length1\b|\/DCTDecode\b|\/JPXDecode\b|\/JBIG2Decode\b|\/CCITTFaxDecode\b/.test(
         dict,
@@ -661,73 +1507,163 @@ export function inspectAndScrubPdfPayload(pdfBase64NoPrefix: string): PdfAirlock
     }
 
     const isObjStm = /\/Type\s*\/ObjStm\b/.test(dict);
+    const rawSlice = pdfBytes.subarray(dataStart, endIdx);
+    const { decoded, didDecompress } = applyStreamFilters(rawSlice, dict);
+    if (didDecompress) decompressedStreamCount++;
 
-    // Fail closed immediately if any candidate content stream uses an unsupported compression filter
-    if (/\/(?:ASCII85Decode|A85|LZWDecode|LZW|RunLengthDecode|RL|Crypt)\b/.test(dict)) {
-      throw new PdfAirlockExtractionError(
-        'PDF Airlock blocked egress: PDF stream uses unsupported compression filter (Fail-Closed).',
-      );
-    }
-
-    let payload = pdfBytes.subarray(dataStart, endIdx);
-    const hasAsciiHex = /\/ASCIIHexDecode\b|\/AHx\b/.test(dict);
-    const hasFlate = /\/FlateDecode\b|\/Fl\b/.test(dict);
-
-    if (hasAsciiHex) {
-      payload = decodeAsciiHexBytes(payload);
-    }
-
-    if (hasFlate) {
-      const inflated = inflatePdfStream(payload);
-      if (!inflated) {
-        throw new PdfAirlockExtractionError(
-          'PDF Airlock blocked egress: corrupt or undecodable /FlateDecode stream (Fail-Closed).',
-        );
-      }
-      const predMatch = dict.match(/\/Predictor\s+(\d+)/);
-      const colMatch = dict.match(/\/Columns\s+(\d+)/);
-      const predictor = predMatch ? Number(predMatch[1]) : 1;
-      const columns = colMatch ? Number(colMatch[1]) : 0;
-      payload = predictor >= 10 && columns > 0 ? undoPngPredictor(inflated, columns) : inflated;
-      decompressedStreamCount++;
-    }
-
-    const decodedLatin = uint8ToLatin1(payload);
+    const decodedLatin = uint8ToLatin1(decoded);
     if (isObjStm) {
       if (/\/Encrypt\b/.test(decodedLatin)) {
         throw new PdfAirlockExtractionError(
           'PDF Airlock blocked egress: encrypted PDF object stream cannot be audited locally (Fail-Closed).',
         );
       }
-      if (/\/Identity-H\b/.test(decodedLatin)) {
-        decodeState.hasIdentityH = true;
-      }
+      if (/\/Identity-H\b/.test(decodedLatin)) hasGlobalIdentityH = true;
+      unpackObjStmDictionaries(decodedLatin, dict, objDictById);
     } else if (/begincmap\b|beginbfchar\b|beginbfrange\b/.test(decodedLatin)) {
-      parseToUnicodeCMap(decodedLatin, decodeState.toUnicodeMap);
+      const cmapInfo = parseToUnicodeCMapInfo(decodedLatin);
+      cmapsByObjId.set(ownerObjId ?? -(cmapsByObjId.size + 1), cmapInfo);
     } else {
-      candidateContentStreams.push(decodedLatin);
+      candidateStreams.push({ objId: ownerObjId, dict, decodedLatin });
     }
 
     streamMarkerRe.lastIndex = endIdx + 9;
   }
 
-  if (decodeState.hasIdentityH && decodeState.toUnicodeMap.size === 0) {
+  // Build Font table & verify every top-level /Type0 (/Identity-H) font has a valid ToUnicode CMap
+  const fontInfoByObjId = new Map<number, ResolvedFontInfo>();
+  for (const [objId, dict] of objDictById.entries()) {
+    if (/\/Type\s*\/Font\b|\/ToUnicode\s+\d+\s+\d+\s+R\b|\/Identity-H\b/.test(dict)) {
+      const info = parseFontInfoFromDict(dict);
+      fontInfoByObjId.set(objId, info);
+      if (
+        !info.isDescendantCidFont &&
+        info.isTwoByteCid &&
+        ((info.toUnicodeObjId !== null && !cmapsByObjId.has(info.toUnicodeObjId)) ||
+          (info.toUnicodeObjId === null && cmapsByObjId.size !== 1))
+      ) {
+        throw new PdfAirlockExtractionError(
+          'PDF Airlock blocked egress: /Identity-H CID font lacks mapped ToUnicode CMap (Fail-Closed).',
+        );
+      }
+    }
+  }
+
+  if (hasGlobalIdentityH && cmapsByObjId.size === 0) {
     throw new PdfAirlockExtractionError(
       'PDF Airlock blocked egress: /Identity-H CID font lacks ToUnicode CMap (Fail-Closed).',
     );
   }
 
+  // Collect unambiguous global fallback bindings (deleting any font name that collides across scopes!)
+  const unambiguousGlobalFonts = new Map<string, ResolvedFontInfo>();
+  const collidingFontNames = new Set<string>();
+  for (const [, dict] of objDictById.entries()) {
+    const localMap = new Map<string, ResolvedFontInfo>();
+    collectFontBindingsFromDict(dict, objDictById, fontInfoByObjId, localMap);
+    for (const [fName, fInfo] of localMap.entries()) {
+      if (collidingFontNames.has(fName)) continue;
+      const existing = unambiguousGlobalFonts.get(fName);
+      if (
+        existing &&
+        (existing.toUnicodeObjId !== fInfo.toUnicodeObjId ||
+          existing.isTwoByteCid !== fInfo.isTwoByteCid)
+      ) {
+        collidingFontNames.add(fName);
+        unambiguousGlobalFonts.delete(fName);
+      } else {
+        unambiguousGlobalFonts.set(fName, fInfo);
+      }
+    }
+  }
+
+  const streamFontBindings = new Map<number, Map<string, ResolvedFontInfo>>();
+  for (const [, dict] of objDictById.entries()) {
+    if (!/\/Type\s*\/Page\b/.test(dict)) continue;
+    const pageFonts = new Map<string, ResolvedFontInfo>(unambiguousGlobalFonts);
+    // Inherit ancestor `/Pages` `/Resources` up the `/Parent` chain first
+    const parentChain: string[] = [];
+    let curDict = dict;
+    const seenParents = new Set<number>();
+    while (true) {
+      const pMatch = curDict.match(/\/Parent\s+(\d+)\s+\d+\s+R\b/);
+      if (!pMatch) break;
+      const pId = Number(pMatch[1]);
+      if (seenParents.has(pId) || !objDictById.has(pId)) break;
+      seenParents.add(pId);
+      const pDict = objDictById.get(pId)!;
+      parentChain.unshift(pDict);
+      curDict = pDict;
+    }
+    for (const ancestorDict of parentChain) {
+      collectFontBindingsFromDict(ancestorDict, objDictById, fontInfoByObjId, pageFonts);
+    }
+    collectFontBindingsFromDict(dict, objDictById, fontInfoByObjId, pageFonts);
+
+    const contentsArr = dict.match(/\/Contents\s*\[([\s\S]*?)\]/);
+    if (contentsArr) {
+      const refRe = /(\d+)\s+\d+\s+R\b/g;
+      let rm: RegExpExecArray | null;
+      while ((rm = refRe.exec(contentsArr[1])) !== null) {
+        streamFontBindings.set(Number(rm[1]), pageFonts);
+      }
+    } else {
+      const singleContent = dict.match(/\/Contents\s+(\d+)\s+\d+\s+R\b/);
+      if (singleContent) {
+        streamFontBindings.set(Number(singleContent[1]), pageFonts);
+      }
+    }
+  }
+
+  // Isolate Form XObject (`/Subtype /Form`) or self-resourced streams with their own `/Resources` `/Font`!
+  for (const cs of candidateStreams) {
+    if (cs.objId !== null && (/\/Resources\b/.test(cs.dict) || /\/Font\b/.test(cs.dict))) {
+      const ownFonts = new Map<string, ResolvedFontInfo>(
+        streamFontBindings.get(cs.objId) ?? unambiguousGlobalFonts,
+      );
+      collectFontBindingsFromDict(cs.dict, objDictById, fontInfoByObjId, ownFonts);
+      streamFontBindings.set(cs.objId, ownFonts);
+    }
+  }
+
+  // Detect conflicting CMaps for unbound synthetic streams
+  let hasConflictingCMaps = false;
+  if (cmapsByObjId.size > 1) {
+    const seen = new Map<number, string>();
+    for (const cmap of cmapsByObjId.values()) {
+      for (const [k, v] of cmap.map.entries()) {
+        const prev = seen.get(k);
+        if (prev !== undefined && prev !== v) {
+          hasConflictingCMaps = true;
+          break;
+        }
+        seen.set(k, v);
+      }
+      if (hasConflictingCMaps) break;
+    }
+  }
+
+  const decodeState: PdfDecodeState = {
+    cmapsByObjId,
+    singleFallbackCMap: cmapsByObjId.size === 1 ? Array.from(cmapsByObjId.values())[0] : null,
+    hasConflictingCMaps,
+    hasGlobalIdentityH,
+    sawUnmappedGlyphs: false,
+  };
+
   const extractedSegments: string[] = [];
-  for (const contentStream of candidateContentStreams) {
-    const pageText = extractPageTextOperators(contentStream, decodeState);
+  for (const cs of candidateStreams) {
+    const bindings =
+      (cs.objId !== null ? streamFontBindings.get(cs.objId) : undefined) ?? unambiguousGlobalFonts;
+    const pageText = extractPageTextOperators(cs.decodedLatin, bindings, decodeState);
     if (pageText) {
       extractedSegments.push(pageText);
     }
   }
 
-  if (decodeState.sawUnmappedTwoByteGlyphs) {
+  if (decodeState.sawUnmappedGlyphs) {
     throw new PdfAirlockExtractionError(
-      'PDF Airlock blocked egress: unmapped 2-byte glyph index stream cannot be decoded safely (Fail-Closed).',
+      'PDF Airlock blocked egress: unmapped subset or 2-byte glyph stream cannot be decoded safely (Fail-Closed).',
     );
   }
 
@@ -756,30 +1692,35 @@ export function inspectAndScrubPdfPayload(pdfBase64NoPrefix: string): PdfAirlock
 
 export function assertZeroPiiEgress(outboundPayloadText: string, knownPrivateSpans: string[] = []): void {
   const leaked: string[] = [];
-  const normalizedOut = outboundPayloadText.normalize('NFKC').toLowerCase();
+  const decodedPercent = percentDecodeMultiPass(outboundPayloadText);
+  const decodedPlus = decodedPercent.replace(/\+/g, ' ');
+  const variants = Array.from(new Set([outboundPayloadText, decodedPercent, decodedPlus]));
 
-  for (const span of knownPrivateSpans) {
-    const clean = span.trim().normalize('NFKC').toLowerCase();
-    if (clean.length >= 4 && normalizedOut.includes(clean)) {
-      leaked.push(span);
+  for (const variant of variants) {
+    const normalizedOut = variant.normalize('NFKC').toLowerCase();
+    for (const span of knownPrivateSpans) {
+      const clean = span.trim().normalize('NFKC').toLowerCase();
+      if (clean.length >= 4 && normalizedOut.includes(clean)) {
+        leaked.push(span);
+      }
     }
-  }
 
-  for (const re of [EMAIL_RE, SECRET_KEY_RE, SSN_RE, CN_ID_RE, PHONE_RE, MASKED_CARD_TAIL_RE]) {
-    const matches = outboundPayloadText.match(re) ?? [];
-    for (const item of matches) {
-      leaked.push(item);
+    for (const re of [EMAIL_RE, SECRET_KEY_RE, SSN_RE, CN_ID_RE, PHONE_RE, MASKED_CARD_TAIL_RE]) {
+      const matches = variant.match(re) ?? [];
+      for (const item of matches) {
+        leaked.push(item);
+      }
     }
-  }
 
-  const cardCandidates = outboundPayloadText.match(CANDIDATE_CARD_RE) ?? [];
-  for (const cand of cardCandidates) {
-    if (passesLuhnCheck(cand.replace(/\D/g, ''))) {
-      leaked.push(cand);
+    const cardCandidates = variant.match(CANDIDATE_CARD_RE) ?? [];
+    for (const cand of cardCandidates) {
+      if (passesLuhnCheck(cand.replace(/\D/g, ''))) {
+        leaked.push(cand);
+      }
     }
   }
 
   if (leaked.length > 0) {
-    throw new PiiAirlockEgressError(leaked);
+    throw new PiiAirlockEgressError(Array.from(new Set(leaked)));
   }
 }

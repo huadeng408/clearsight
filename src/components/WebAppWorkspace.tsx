@@ -4,7 +4,14 @@ import { SPECIMENS, specimenToClusterSnapshot, type SpecimenDefinition } from '.
 import { webHybridClient } from '../core/firebaseWebRuntime.ts';
 import { extractOfferPricingFromCopy, scanDecisionCluster } from '../core/domClusterResolver.ts';
 import { createUnassumedOfferContext } from '../core/billingCliffEngine.ts';
-import { inspectAndScrubPdfPayload, scrubPersonalIdentifiers } from '../core/piiAirlockGuard.ts';
+import {
+  fetchAndScrubRemotePdfAirlock,
+  inspectAndScrubPdfPayload,
+  isPdfExternalUrl,
+  probeExtensionlessUrlForPdfAirlock,
+  sanitizeExternalUrlForAirlock,
+  scrubPersonalIdentifiers,
+} from '../core/piiAirlockGuard.ts';
 import { formatStage1EnginePill, formatStage2EnginePill } from '../core/telemetryLabels.ts';
 import type {
   CloudContractActuaryReport,
@@ -173,6 +180,7 @@ export const WebAppWorkspace: React.FC = () => {
     setXrayActive(true);
     try {
       const isUrl = /^https?:\/\/\S+$/i.test(trimmed);
+      const isRemotePdfUrl = isUrl && isPdfExternalUrl(trimmed);
       // If user submits an external URL, discard any previously attached PDF so inputs never cross-contaminate!
       const pdfB64ForRun = isUrl ? null : attachedPdfBase64;
       const pdfNameForRun = isUrl ? null : attachedPdfName;
@@ -192,14 +200,30 @@ export const WebAppWorkspace: React.FC = () => {
       }
 
       let safeUrl: string | null = null;
-      if (isUrl) {
-        const urlScrub = scrubPersonalIdentifiers(trimmed);
+      let resolvedRemotePdf = false;
+      if (isRemotePdfUrl) {
+        const remotePdf = await fetchAndScrubRemotePdfAirlock(trimmed);
+        totalRedactions += remotePdf.redactionCount + remotePdf.urlRedactionCount;
+        scrubbedCombinedTerms = remotePdf.scrubbedExtractedText;
+        resolvedRemotePdf = true;
+        safeUrl = null;
+      } else if (isUrl) {
+        const urlScrub = sanitizeExternalUrlForAirlock(trimmed);
         totalRedactions += urlScrub.redactionCount;
-        safeUrl = urlScrub.sanitizedText;
+        const probedPdf = await probeExtensionlessUrlForPdfAirlock(trimmed);
+        if (probedPdf) {
+          totalRedactions += probedPdf.redactionCount;
+          scrubbedCombinedTerms = probedPdf.scrubbedExtractedText;
+          resolvedRemotePdf = true;
+          safeUrl = null;
+        } else {
+          safeUrl = urlScrub.sanitizedText;
+        }
       }
 
       // Extract explicit prices ONLY from user-supplied text/PDF; NEVER inherit demo specimen prices!
-      const parsedFromCustom = !isUrl && scrubbedCombinedTerms
+      const hasLocalTermsBody = !safeUrl && Boolean(scrubbedCombinedTerms);
+      const parsedFromCustom = hasLocalTermsBody
         ? extractOfferPricingFromCopy(scrubbedCombinedTerms)
         : null;
       const hasExplicitOffer = Boolean(parsedFromCustom && parsedFromCustom.recurringPrice > 0);
@@ -210,7 +234,7 @@ export const WebAppWorkspace: React.FC = () => {
       if (modePref !== 'only_on_device') {
         const liveActuary = await webHybridClient.runCloudContractActuary({
           offer: customOffer,
-          rawTermsText: isUrl ? '' : scrubbedCombinedTerms,
+          rawTermsText: safeUrl ? '' : scrubbedCombinedTerms,
           externalTermsUrl: safeUrl,
           pdfBase64NoPrefix: null, // Decompressed & scrubbed locally above; 0 binary bytes sent!
           unassumedOffer: !hasExplicitOffer,
@@ -219,17 +243,23 @@ export const WebAppWorkspace: React.FC = () => {
         setActuaryReport(liveActuary);
       }
 
+      const nextSourceKind: 'url' | 'pdf' | 'text' =
+        pdfB64ForRun || resolvedRemotePdf ? 'pdf' : safeUrl ? 'url' : 'text';
       setIsCustomAudit(true);
-      setCustomSourceKind(pdfB64ForRun ? 'pdf' : isUrl ? 'url' : 'text');
+      setCustomSourceKind(nextSourceKind);
       setCustomRedactionCount(totalRedactions);
       setCustomAuditedUrl(safeUrl);
       setActiveTermsText(
-        isUrl
-          ? `Audited external URL via Gemini urlContext: ${safeUrl}`
-          : scrubbedCombinedTerms,
+        safeUrl ? `Audited external URL via Gemini urlContext: ${safeUrl}` : scrubbedCombinedTerms,
       );
       setCustomBannerTitle(
-        pdfNameForRun ? `PDF Audit: ${pdfNameForRun}` : safeUrl ? safeUrl : scrubbedCombinedTerms.slice(0, 52),
+        pdfNameForRun
+          ? `PDF Audit: ${pdfNameForRun}`
+          : resolvedRemotePdf
+            ? 'Remote PDF Audit (Scrubbed Locally)'
+            : safeUrl
+              ? safeUrl
+              : scrubbedCombinedTerms.slice(0, 52),
       );
       setActiveOffer(customOffer);
       setShieldReport({
@@ -262,7 +292,9 @@ export const WebAppWorkspace: React.FC = () => {
 
   const edgePillLabel = isCustomAudit
     ? xrayActive
-      ? 'Local PII Airlock · Verified'
+      ? customSourceKind === 'url'
+        ? 'URL Query Airlock · Scrubbed'
+        : 'Local PII Airlock · Verified'
       : 'Standby'
     : formatStage1EnginePill({
         xrayActive,

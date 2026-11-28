@@ -61,7 +61,7 @@ const AIRLINE_OFFER: OfferPricingContext = {
   windowUnit: 'hours',
   recurringPrice: 250,
   billingPeriod: 'year',
-  precheckedAddonPrice: 38,
+  precheckedAddonPrice: 19,
   seats: 1,
 };
 
@@ -251,7 +251,7 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
       },
     },
     seedActuary: {
-      cacheKey: '85d63e4b47eab03cc6753edb9a64587e307a5d9195ba3083cf491da663a38a32',
+      cacheKey: '2db6c08adac979984ac3ca57d5c393d318121c0a97c2974b83f28343c4d06de4',
       currencySymbol: '$',
       windowUnit: 'hours',
       advertisedPriceLabel: '$0 Fee',

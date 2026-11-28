@@ -1,5 +1,6 @@
 import React from 'react';
 import { ArrowRight, Check, ShieldCheck } from 'lucide-react';
+import { computeAdjustedCliffMetrics } from '../core/billingCliffEngine.ts';
 import type { CloudContractActuaryReport } from '../core/types.ts';
 
 interface TruthGapCliffHeroProps {
@@ -45,18 +46,9 @@ export const TruthGapCliffHero: React.FC<TruthGapCliffHeroProps> = ({
     );
   }
 
-  const adjustedAmbush = Math.max(
-    0,
-    Number((report.ambushLiabilityAmount - addonRemovedSavings).toFixed(2)),
-  );
-  const adjustedAnnual = Math.max(
-    adjustedAmbush,
-    Number(
-      (
-        report.annualMaxExposure -
-        (report.windowUnit === 'hours' ? addonRemovedSavings : addonRemovedSavings * 12)
-      ).toFixed(2),
-    ),
+  const { adjustedAmbush, adjustedAnnual } = computeAdjustedCliffMetrics(
+    report,
+    addonRemovedSavings,
   );
 
   const isHourWindow = report.windowUnit === 'hours';
