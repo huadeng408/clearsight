@@ -29,10 +29,8 @@ import type {
 } from './types.ts';
 import {
   assertZeroPiiEgress,
-  fetchAndScrubRemotePdfAirlock,
+  fetchAndScrubVerifiedExternalUrl,
   inspectAndScrubPdfPayload,
-  probeExtensionlessUrlForPdfAirlock,
-  sanitizeExternalUrlForAirlock,
   scrubPersonalIdentifiers,
 } from './piiAirlockGuard.ts';
 import {
@@ -558,27 +556,14 @@ export class ClearSightHybridClient {
     const allRedactedSpans = [...scrubbedText.redactedSpans];
     let usedLocalPdfAirlock = Boolean(pdfBase64NoPrefix);
 
-    // Percent-decode & scrub external URLs, and intercept `.pdf` URLs through local Fail-Closed PDF Airlock!
-    let safeExternalUrl: string | null = null;
+    // Fetch & scrub external URLs locally (Fail-Closed on CORS/binary/scanned PDFs; zero cloud urlContext reconnection!)
+    const safeExternalUrl: string | null = null;
     if (externalTermsUrl) {
-      const urlAudit = sanitizeExternalUrlForAirlock(externalTermsUrl);
-      allRedactedSpans.push(...urlAudit.redactedSpans);
-      if (urlAudit.isPdfUrl) {
-        const remotePdf = await fetchAndScrubRemotePdfAirlock(externalTermsUrl);
-        allRedactedSpans.push(...remotePdf.redactedSpans);
-        combinedScrubbedTerms = `${combinedScrubbedTerms}\n${remotePdf.scrubbedExtractedText}`.trim();
+      const remoteVerified = await fetchAndScrubVerifiedExternalUrl(externalTermsUrl);
+      allRedactedSpans.push(...remoteVerified.urlRedactedSpans, ...remoteVerified.redactedSpans);
+      combinedScrubbedTerms = `${combinedScrubbedTerms}\n${remoteVerified.scrubbedPlainText}`.trim();
+      if (remoteVerified.isPdf) {
         usedLocalPdfAirlock = true;
-        safeExternalUrl = null;
-      } else {
-        const probedPdf = await probeExtensionlessUrlForPdfAirlock(externalTermsUrl);
-        if (probedPdf) {
-          allRedactedSpans.push(...probedPdf.redactedSpans);
-          combinedScrubbedTerms = `${combinedScrubbedTerms}\n${probedPdf.scrubbedExtractedText}`.trim();
-          usedLocalPdfAirlock = true;
-          safeExternalUrl = null;
-        } else {
-          safeExternalUrl = urlAudit.sanitizedText;
-        }
       }
     }
 

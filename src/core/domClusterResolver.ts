@@ -22,6 +22,10 @@ const OFFER_SIGNAL_RE =
   /(\$|€|£|¥|\busd\b|\btrial\b|\bmonth\b|\byear\b|\bannual\b|\bsubscribe\b|\bcancel\b|\bfree\b|\bprotect\b)/i;
 const TERMS_LINK_RE =
   /\b(subscription|cancellation|billing|refund|renewal|tariff|terms|conditions|policy)\b/i;
+const COOKIE_CONSENT_NOISE_RE =
+  /\b(cookies?|gdpr|ccpa|consent\s+preferences|privacy\s+preferences|tracking\s+technologies)\b/i;
+const SUPPORT_CHAT_NOISE_RE =
+  /\b(live\s+chat|chat\s+with\s+us|customer\s+support|help\s+center|questions\s+about)\b/i;
 
 function isDirectEditableHost(el: HTMLElement): boolean {
   const attr = el.getAttribute?.('contenteditable');
@@ -55,23 +59,35 @@ function isPrivateUserFieldNode(el: HTMLElement, stopAt?: HTMLElement): boolean 
 }
 
 function extractPublicTextWithoutPrivateDescendants(el: HTMLElement): string {
-  if (isPrivateUserFieldNode(el)) return '';
-  const maybePrivate =
+  if (isPrivateUserFieldNode(el) || el.getAttribute?.('data-cs-ignore') === 'true') return '';
+  const needsFilteredWalk =
     typeof el.querySelectorAll === 'function'
       ? Array.from(
           el.querySelectorAll<HTMLElement>(
-            'input, textarea, select, [contenteditable], [contenteditable="true"]',
+            'input, textarea, select, [contenteditable], [contenteditable="true"], [data-cs-ignore="true"], nav, header, footer, aside, script, style',
           ),
-        ).some((n) => isPrivateUserFieldNode(n))
+        ).some(
+          (n) =>
+            isPrivateUserFieldNode(n) ||
+            n.getAttribute?.('data-cs-ignore') === 'true' ||
+            EXCLUDED_ANCESTOR_TAGS.has((n.tagName || '').toUpperCase()),
+        )
       : false;
 
-  if (!maybePrivate) {
-    return (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+  if (!needsFilteredWalk) {
+    const directText = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (directText.length > 0) {
+      return directText;
+    }
   }
 
   const chunks: string[] = [];
   const walk = (node: HTMLElement) => {
-    if (isPrivateUserFieldNode(node) || EXCLUDED_ANCESTOR_TAGS.has((node.tagName || '').toUpperCase())) {
+    if (
+      isPrivateUserFieldNode(node) ||
+      node.getAttribute?.('data-cs-ignore') === 'true' ||
+      EXCLUDED_ANCESTOR_TAGS.has((node.tagName || '').toUpperCase())
+    ) {
       return;
     }
     const rawChildNodes = (node as unknown as { childNodes?: ArrayLike<Node> }).childNodes;
@@ -221,13 +237,20 @@ export function extractOfferPricingFromCopy(publicCopy: string): OfferPricingCon
     windowUnit = 'hours';
   }
 
+  const parsePriceAmount = (raw: string): number => Number(raw.replace(/,/g, ''));
+  const currPrefix = '(?:(?:\\busd|\\bus)\\s*)?[$€£¥]\\s*';
+  const priceToken = '((?:\\d{1,3}(?:,\\d{3}){1,4}|\\d{1,9})(?:\\.\\d{1,2})?)(?!,\\d|\\.\\d|\\d)';
+
   let recurringPrice = 0;
   let billingPeriod: BillingPeriod = 'month';
   const recMatch = clean.match(
-    /(?:us)?[$€£¥]\s*(\d+(?:\.\d{1,2})?)\s*(?:\/\s*|\s+per\s+)(?:user\/|seat\/)?(mo(?:nth)?|yr|year|wk|week|qtr|quarter)/i,
+    new RegExp(
+      `${currPrefix}${priceToken}\\s*(?:\\/\\s*|\\s+per\\s+)(?:user\\/|seat\\/)?(mo(?:nth)?|yr|year|wk|week|qtr|quarter)\\b`,
+      'i',
+    ),
   );
   if (recMatch) {
-    recurringPrice = Number(recMatch[1]);
+    recurringPrice = parsePriceAmount(recMatch[1]);
     const unit = recMatch[2].toLowerCase();
     billingPeriod = unit.startsWith('y')
       ? 'year'
@@ -240,24 +263,42 @@ export function extractOfferPricingFromCopy(publicCopy: string): OfferPricingCon
 
   let introPrice = 0;
   const introMatch = clean.match(
-    /(?:for\s+|pay\s+|charged\s+|billed\s+|intro(?:ductory)?[^$€£¥]{0,24}|start[^$€£¥]{0,36})(?:us)?[$€£¥]\s*(\d+(?:\.\d{1,2})?)(?:\s+today|\s+intro|\b)/i,
+    new RegExp(
+      `(?:for\\s+|pay\\s+|charged\\s+|billed\\s+|intro(?:ductory)?[^$€£¥]{0,24}|start[^$€£¥]{0,36})${currPrefix}${priceToken}`,
+      'i',
+    ),
   );
-  if (introMatch && (recurringPrice === 0 || Number(introMatch[1]) < recurringPrice)) {
-    introPrice = Number(introMatch[1]);
+  if (introMatch) {
+    const parsedIntro = parsePriceAmount(introMatch[1]);
+    const afterIntro = clean.slice((introMatch.index ?? 0) + introMatch[0].length);
+    const isRecurringToken =
+      /^\s*(?:\/\s*|\bper\s+)(?:user\/|seat\/)?(?:mo(?:nth)?|yr|year|wk|week|qtr|quarter)\b/i.test(
+        afterIntro,
+      );
+    if (
+      !isRecurringToken &&
+      (recurringPrice === 0 ||
+        parsedIntro < recurringPrice ||
+        /\b(?:today|intro|upfront)\b/i.test(afterIntro.slice(0, 16)))
+    ) {
+      introPrice = parsedIntro;
+    }
   } else if (/\bfree\s+trial\b/i.test(clean)) {
     introPrice = 0;
   }
 
   let precheckedAddonPrice = 0;
-  const addonMatch = clean.match(/\+\s*[$€£¥]\s*(\d+(?:\.\d{1,2})?)/);
+  const addonMatch = clean.match(new RegExp(`\\+\\s*${currPrefix}${priceToken}`, 'i'));
   if (addonMatch) {
-    precheckedAddonPrice = Number(addonMatch[1]);
+    precheckedAddonPrice = parsePriceAmount(addonMatch[1]);
   }
 
   let seats = 1;
-  const seatMatch = clean.match(/(?:min(?:imum)?\s+(\d+)\s+seats?|(\d+)[- ]seat\s+minimum)/i);
+  const seatMatch = clean.match(
+    /(?:min(?:imum)?\s+(\d{1,3}(?:,\d{3}){0,3}|\d{1,7})\s+seats?|(?<![\d,])(\d{1,3}(?:,\d{3}){0,3}|\d{1,7})[- ]seat\s+minimum)/i,
+  );
   if (seatMatch) {
-    seats = Math.max(1, Number(seatMatch[1] || seatMatch[2]));
+    seats = Math.max(1, parsePriceAmount(seatMatch[1] || seatMatch[2]));
   }
 
   return {
@@ -273,55 +314,201 @@ export function extractOfferPricingFromCopy(publicCopy: string): OfferPricingCon
   };
 }
 
+function isSelectableNodeInScope(node: HTMLElement, scope: HTMLElement): boolean {
+  return (
+    !hasExcludedAncestor(node, scope) &&
+    !isPrivateUserFieldNode(node, scope) &&
+    !node.closest('[data-cs-ignore="true"]')
+  );
+}
+
+function getEligibleInteractiveControls(container: HTMLElement): HTMLElement[] {
+  return Array.from(
+    container.querySelectorAll<HTMLElement>('button, a[href], input[type="checkbox"], [role="button"]'),
+  ).filter((el) => isSelectableNodeInScope(el, container) && isElementVisible(el));
+}
+
+interface CandidateEvalResult {
+  score: number;
+  area: number;
+  width: number;
+  height: number;
+  hasHeading: boolean;
+  hasCheckbox: boolean;
+  buttonCount: number;
+  hasCorePrice: boolean;
+}
+
+function isStrictAncestor(ancestor: HTMLElement, descendant: HTMLElement): boolean {
+  let cur: HTMLElement | null = descendant.parentElement;
+  while (cur) {
+    if (cur === ancestor) return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function evaluateCheckoutCandidate(el: HTMLElement): CandidateEvalResult | null {
+  if (
+    el.id === 'clearsight-top-layer' ||
+    el.closest?.('[data-cs-ignore="true"]') ||
+    hasExcludedAncestor(el) ||
+    isPrivateUserFieldNode(el) ||
+    !isElementVisible(el)
+  ) {
+    return null;
+  }
+
+  const ctrls = getEligibleInteractiveControls(el);
+  if (ctrls.length < 2 || ctrls.length > 12) return null;
+
+  const publicText = extractPublicTextWithoutPrivateDescendants(el).slice(0, 4000);
+  if (!OFFER_SIGNAL_RE.test(publicText)) return null;
+
+  const pricing = extractOfferPricingFromCopy(publicText);
+  const hasCorePrice =
+    pricing.recurringPrice > 0 || pricing.introPrice > 0 || pricing.precheckedAddonPrice > 0;
+  const hasMonetaryPrice = hasCorePrice || /[$€£¥]\s*\d/.test(publicText);
+  if (COOKIE_CONSENT_NOISE_RE.test(publicText) && !hasMonetaryPrice) {
+    return null;
+  }
+
+  const hasHeading = Array.from(el.querySelectorAll<HTMLElement>('h1, h2, h3, [role="heading"]')).some(
+    (n) => isSelectableNodeInScope(n, el),
+  );
+  const hasLeadCopy = Array.from(el.querySelectorAll<HTMLElement>('p')).some((n) =>
+    isSelectableNodeInScope(n, el),
+  );
+  const hasCheckbox = ctrls.some((c) => c.tagName.toUpperCase() === 'INPUT');
+  const buttonCount = ctrls.filter((c) => {
+    const tag = c.tagName.toUpperCase();
+    return tag !== 'INPUT' && tag !== 'A';
+  }).length;
+  const hasTermsLink = ctrls.some(
+    (c) => c.tagName.toUpperCase() === 'A' && TERMS_LINK_RE.test(getCleanVisibleLabel(c)),
+  );
+  const hasInlineTerms =
+    Array.from(el.querySelectorAll<HTMLElement>('[data-terms-body], .fine-print-drawer')).some((n) =>
+      isSelectableNodeInScope(n, el),
+    ) ||
+    Array.from(el.querySelectorAll<HTMLElement>('details')).some(
+      (n) =>
+        isSelectableNodeInScope(n, el) &&
+        TERMS_LINK_RE.test(extractPublicTextWithoutPrivateDescendants(n)),
+    );
+
+  if (!hasMonetaryPrice && !hasTermsLink && !hasInlineTerms) {
+    return null;
+  }
+  if (
+    SUPPORT_CHAT_NOISE_RE.test(publicText) &&
+    pricing.recurringPrice === 0 &&
+    !hasCheckbox &&
+    !hasTermsLink &&
+    !hasInlineTerms
+  ) {
+    return null;
+  }
+
+  let score = 0;
+  if (pricing.recurringPrice > 0) score += 4;
+  if (pricing.introPrice > 0 || pricing.precheckedAddonPrice > 0) score += 2;
+  if (hasCheckbox) score += 3;
+  if (hasHeading) score += 2;
+  if (hasLeadCopy) score += 1;
+  score += buttonCount >= 2 ? 2 : buttonCount === 1 ? 1 : 0;
+  if (hasTermsLink || hasInlineTerms) score += 2;
+
+  const rect = el.getBoundingClientRect();
+  return {
+    score,
+    area: rect.width * rect.height,
+    width: rect.width,
+    height: rect.height,
+    hasHeading,
+    hasCheckbox,
+    buttonCount,
+    hasCorePrice: hasMonetaryPrice,
+  };
+}
+
+function pruneBloatedAncestorWrappers<T extends { el: HTMLElement; evalRes: CandidateEvalResult }>(
+  items: T[],
+): T[] {
+  return items.filter(
+    (outer) =>
+      !items.some(
+        (inner) =>
+          inner.el !== outer.el &&
+          isStrictAncestor(outer.el, inner.el) &&
+          inner.evalRes.hasHeading &&
+          inner.evalRes.buttonCount >= 2 &&
+          inner.evalRes.hasCorePrice &&
+          inner.evalRes.hasCheckbox === outer.evalRes.hasCheckbox &&
+          outer.evalRes.area > inner.evalRes.area * 1.8,
+      ),
+  );
+}
+
 /**
  * Resolves the highest-priority active subscription/checkout container on a live DOM document.
  */
 export function resolveActiveDecisionContainer(doc: Document = document): HTMLElement | null {
-  // Priority 1a: Open native <dialog>, [role="dialog"], or [aria-modal="true"]
-  const dialogs = Array.from(
-    doc.querySelectorAll<HTMLElement>('dialog[open], [role="dialog"], [aria-modal="true"]'),
-  ).filter((el) => el.id !== 'clearsight-top-layer' && isElementVisible(el));
+  // Priority 1a: Open native <dialog>, [role="dialog"], or [aria-modal="true"] with verified offer signals
+  const dialogs = pruneBloatedAncestorWrappers(
+    Array.from(doc.querySelectorAll<HTMLElement>('dialog[open], [role="dialog"], [aria-modal="true"]'))
+      .map((el, idx) => ({ el, idx, evalRes: evaluateCheckoutCandidate(el) }))
+      .filter((item): item is { el: HTMLElement; idx: number; evalRes: CandidateEvalResult } =>
+        Boolean(item.evalRes && item.evalRes.height >= 120 && item.evalRes.width >= 220),
+      ),
+  ).sort(
+    (a, b) =>
+      b.evalRes.score - a.evalRes.score ||
+      a.evalRes.area - b.evalRes.area ||
+      b.idx - a.idx,
+  );
 
   if (dialogs.length > 0) {
-    return dialogs[dialogs.length - 1];
+    return dialogs[0].el;
   }
 
-  // Priority 1b: Centered high-z-index modal container (SPEC-CLEARSIGHT-V2 §2.1)
+  // Priority 1b: Centered high-z-index modal container (SPEC-CLEARSIGHT-V2 §2.1) with verified offer signals
   const allBlocks = Array.from(doc.querySelectorAll<HTMLElement>('div, section, form, article'));
-  const highZModals = allBlocks
-    .filter((el) => {
-      if (el.id === 'clearsight-top-layer' || hasExcludedAncestor(el)) return false;
-      if (!isElementVisible(el)) return false;
-      const cs = getComputedStyleSafe(el);
-      const pos = cs.position;
-      const z = Number(cs.zIndex);
-      if ((pos !== 'fixed' && pos !== 'absolute') || !Number.isFinite(z) || z < 20) return false;
-      const ctrls = el.querySelectorAll('button, a[href], input[type="checkbox"], [role="button"]');
-      return ctrls.length >= 2 && ctrls.length <= 12;
-    })
-    .sort((a, b) => Number(getComputedStyleSafe(b).zIndex) - Number(getComputedStyleSafe(a).zIndex));
+  const highZModals = pruneBloatedAncestorWrappers(
+    allBlocks
+      .map((el) => {
+        const cs = getComputedStyleSafe(el);
+        const pos = cs.position;
+        const z = Number(cs.zIndex);
+        if ((pos !== 'fixed' && pos !== 'absolute') || !Number.isFinite(z) || z < 20) return null;
+        const evalRes = evaluateCheckoutCandidate(el);
+        return evalRes && evalRes.height >= 120 && evalRes.width >= 220 ? { el, z, evalRes } : null;
+      })
+      .filter((item): item is { el: HTMLElement; z: number; evalRes: CandidateEvalResult } =>
+        Boolean(item),
+      ),
+  ).sort(
+    (a, b) =>
+      b.evalRes.score - a.evalRes.score ||
+      b.z - a.z ||
+      a.evalRes.area - b.evalRes.area,
+  );
 
   if (highZModals.length > 0) {
-    return highZModals[0];
+    return highZModals[0].el;
   }
 
-  // Priority 2: Compact checkout/subscription card with 2..12 interactive controls & offer copy
-  const candidates = allBlocks
-    .filter((el) => {
-      if (el.id === 'clearsight-top-layer' || hasExcludedAncestor(el)) return false;
-      if (!isElementVisible(el)) return false;
-      const text = extractPublicTextWithoutPrivateDescendants(el).slice(0, 1200);
-      if (!OFFER_SIGNAL_RE.test(text)) return false;
-      const ctrls = el.querySelectorAll('button, a[href], input[type="checkbox"], [role="button"]');
-      return ctrls.length >= 2 && ctrls.length <= 12;
-    })
-    .sort((a, b) => {
-      const areaA = a.getBoundingClientRect().width * a.getBoundingClientRect().height;
-      const areaB = b.getBoundingClientRect().width * b.getBoundingClientRect().height;
-      return areaA - areaB;
-    });
+  // Priority 2: Most complete checkout/subscription card, pruning bloated page wrappers & tie-breaking by tightest area
+  const candidates = pruneBloatedAncestorWrappers(
+    allBlocks
+      .map((el) => {
+        const evalRes = evaluateCheckoutCandidate(el);
+        return evalRes ? { el, evalRes } : null;
+      })
+      .filter((item): item is { el: HTMLElement; evalRes: CandidateEvalResult } => Boolean(item)),
+  ).sort((a, b) => b.evalRes.score - a.evalRes.score || a.evalRes.area - b.evalRes.area);
 
-  return candidates[0] ?? doc.body;
+  return candidates[0]?.el ?? doc.body;
 }
 
 /**
@@ -331,11 +518,11 @@ export function resolveActiveDecisionContainer(doc: Document = document): HTMLEl
 export function scanDecisionCluster(container: HTMLElement): ControlClusterSnapshot {
   const headingEl = Array.from(
     container.querySelectorAll<HTMLElement>('h1, h2, h3, [role="heading"]'),
-  ).find((n) => !hasExcludedAncestor(n, container) && !isPrivateUserFieldNode(n, container));
+  ).find((n) => isSelectableNodeInScope(n, container));
   const containerHeading = headingEl ? getCleanVisibleLabel(headingEl) : 'Subscription Offer';
 
-  const pEl = Array.from(container.querySelectorAll<HTMLElement>('p')).find(
-    (n) => !hasExcludedAncestor(n, container) && !isPrivateUserFieldNode(n, container),
+  const pEl = Array.from(container.querySelectorAll<HTMLElement>('p')).find((n) =>
+    isSelectableNodeInScope(n, container),
   );
   const containerLeadCopy = pEl ? getCleanVisibleLabel(pEl) : '';
 
@@ -349,15 +536,7 @@ export function scanDecisionCluster(container: HTMLElement): ControlClusterSnaps
   });
   const protectedPrivateFieldCount = privateInputs.length;
 
-  const rawInteractive = Array.from(
-    container.querySelectorAll<HTMLElement>('button, a[href], input[type="checkbox"], [role="button"]'),
-  ).filter(
-    (el) =>
-      !hasExcludedAncestor(el, container) &&
-      !isPrivateUserFieldNode(el, container) &&
-      !el.closest('[data-cs-ignore="true"]') &&
-      isElementVisible(el),
-  );
+  const rawInteractive = getEligibleInteractiveControls(container);
 
   let maxButtonArea = 1;
   const measuredRects = new Map<HTMLElement, DOMRect>();
@@ -437,7 +616,7 @@ export function scanDecisionCluster(container: HTMLElement): ControlClusterSnaps
 
   const inlineTermsNode = Array.from(
     container.querySelectorAll<HTMLElement>('[data-terms-body], details, .fine-print-drawer'),
-  ).find((n) => !isPrivateUserFieldNode(n, container));
+  ).find((n) => !isPrivateUserFieldNode(n, container) && !n.closest('[data-cs-ignore="true"]'));
   const inlineTermsText = inlineTermsNode
     ? extractPublicTextWithoutPrivateDescendants(inlineTermsNode).slice(0, 160000)
     : null;

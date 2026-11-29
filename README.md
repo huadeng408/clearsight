@@ -47,10 +47,12 @@ Operates directly on live external websites with **zero page gray-wash**:
 # 1. Install locked dependencies
 npm ci
 
-# 2. (Optional for live cloud calls; unit tests & builds pass offline without keys)
+# 2. Optional for self-hosted cloud Gemini calls (`scripts/lint-guard.mjs` forbids committing `AIza` keys;
+#    clean clones build offline with `webApp/extApp = null` unless `.env.local` is populated, while the live
+#    site and GitHub Release `clearsight-mv3-extension.zip` ship pre-bound to the production Firebase project):
 cp .env.example .env.local
 
-# 3. Run secret/hygiene guard, strict TypeScript check, 25 unit tests, Web build & MV3 Extension package
+# 3. Run secret/hygiene guard, strict TypeScript check, 30 unit tests, Web build & MV3 Extension package
 npm run ci
 ```
 

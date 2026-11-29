@@ -50,7 +50,10 @@ export function inferAddonRecurrenceFromCopy(
   if (/(?:\/\s*|\bper\s+)(wk|week)\b|\bweekly\b/i.test(rawCopy)) {
     return 'week';
   }
-  if (/\b(upfront|one[- ]time|flat\s+fee)\b/i.test(rawCopy) || /\+\s*[$€£¥]\s*\d/.test(rawCopy)) {
+  if (
+    /\b(upfront|one[- ]time|flat\s+fee)\b/i.test(rawCopy) ||
+    /\+\s*(?:(?:\busd|\bus)\s*)?[$€£¥]\s*\d/i.test(rawCopy)
+  ) {
     return 'one_time';
   }
   return fallbackPeriod;

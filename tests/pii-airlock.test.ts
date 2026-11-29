@@ -81,6 +81,44 @@ test('Seam S3.3: extractOfferPricingFromCopy extracts pure numeric/enum offer ve
 
   const unrelated = extractOfferPricingFromCopy('Read the latest engineering blog article');
   assert.equal(unrelated.recurringPrice, 0);
+
+  const enterpriseComma = extractOfferPricingFromCopy(
+    'Start 14-Day Trial: Pay $1,200 today, then $2,400/yr +$1,500 pack (minimum 1,000 seats)',
+  );
+  assert.equal(enterpriseComma.introPrice, 1200);
+  assert.equal(enterpriseComma.recurringPrice, 2400);
+  assert.equal(enterpriseComma.billingPeriod, 'year');
+  assert.equal(enterpriseComma.precheckedAddonPrice, 1500);
+  assert.equal(enterpriseComma.seats, 1000);
+
+  const mixedCommaMonthly = extractOfferPricingFromCopy(
+    'Pay $1,200 today, then $99/mo +$1,500.50 enterprise compliance pack',
+  );
+  assert.equal(mixedCommaMonthly.introPrice, 1200);
+  assert.equal(mixedCommaMonthly.recurringPrice, 99);
+  assert.equal(mixedCommaMonthly.billingPeriod, 'month');
+  assert.equal(mixedCommaMonthly.precheckedAddonPrice, 1500.5);
+
+  const clausePunct = extractOfferPricingFromCopy(
+    'Pay USD $1,200, then $2,400/yr +$1,500.',
+  );
+  assert.equal(clausePunct.introPrice, 1200);
+  assert.equal(clausePunct.recurringPrice, 2400);
+  assert.equal(clausePunct.precheckedAddonPrice, 1500);
+
+  const periodDot = extractOfferPricingFromCopy('Start trial for $0.99. Then $59.99/mo +$14.99, billed annually.');
+  assert.equal(periodDot.introPrice, 0.99);
+  assert.equal(periodDot.recurringPrice, 59.99);
+  assert.equal(periodDot.precheckedAddonPrice, 14.99);
+
+  const malformedComma = extractOfferPricingFromCopy('Pay $1,20 items');
+  assert.equal(malformedComma.introPrice, 0);
+
+  const tPrice0 = performance.now();
+  extractOfferPricingFromCopy('1'.repeat(160000));
+  extractOfferPricingFromCopy('1,'.repeat(80000));
+  extractOfferPricingFromCopy('pay $' + '123,'.repeat(40000) + 'X');
+  assert.ok(performance.now() - tPrice0 < 250, 'extractOfferPricingFromCopy exhibited ReDoS on 160KB');
 });
 
 test('Seam S3.5: Decompresses /FlateDecode PDF (even right after an /Image object) and strips kerning-split TJ PII fragments completely', () => {
@@ -902,4 +940,151 @@ test('Seam S3.14: Blocks TJ -150/-400 kerning PII splits, blocks spaced PII in a
   const tRedos0 = performance.now();
   scrubPersonalIdentifiers('a.'.repeat(40000));
   assert.ok(performance.now() - tRedos0 < 250, 'EMAIL_RE exhibited quadratic ReDoS on dot leaders');
+});
+
+test('Seam S3.15: Scrubs cross-line Luhn cards/phones/IDs/keys, blocks TJ -300 non-punctuation kerning splits, and enforces Fail-Closed on cross-origin extensionless URLs', async () => {
+  // 1. Exact Red-Team Probe P2: Cross-line pasted Luhn card and hyphenated phone
+  const crossLineRaw = 'Card: 4532 0151\n1283 0366 Tel: (415) 890-\n2311 ID: 110101\n19900307451X Key: sk-proj-AbCdEfGh\n1234567890IjKlMnOp Email';
+  assert.throws(() => assertZeroPiiEgress(crossLineRaw), PiiAirlockEgressError);
+
+  const crossLineScrub = scrubPersonalIdentifiers(crossLineRaw);
+  assert.equal(crossLineScrub.redactionCount, 4);
+  assert.ok(!crossLineScrub.sanitizedText.includes('4532'));
+  assert.ok(!crossLineScrub.sanitizedText.includes('1283'));
+  assert.ok(!crossLineScrub.sanitizedText.includes('890'));
+  assert.ok(!crossLineScrub.sanitizedText.includes('2311'));
+  assert.ok(!crossLineScrub.sanitizedText.includes('110101'));
+  assert.ok(!crossLineScrub.sanitizedText.includes('19900307451X'));
+  assert.ok(!crossLineScrub.sanitizedText.includes('1234567890IjKlMnOp'));
+  assert.ok(crossLineScrub.sanitizedText.endsWith(' Email'));
+  assert.doesNotThrow(() =>
+    assertZeroPiiEgress(crossLineScrub.sanitizedText, crossLineScrub.redactedSpans),
+  );
+
+  // 1b. Preceding line numbers, indented cross-line cards, hyphen-newline CN IDs, wrapped domains/keys, and zero ISO-date false positives
+  const trickyMultiline = [
+    'Step 1\n4532 0151 1283 0366',
+    'Step 2\n4532 0151 1283 0366',
+    'Section 9.2\n4532 0151 1283 0366',
+    'Year 2024\n4532 0151 1283 0366',
+    'Year 2026\n      4532 0151\n      1283 0366',
+    'Dual:\n4532 0151 1283 0366\n4532 0151 1283 0366',
+    'ID: 110101-\n19900307451X',
+    'Email\nalex@stu\ndio.org',
+    'Alt: alex.riv\nera@studio.org',
+    'Key1: sk-AbCd\nEfGh1234567890IjKlMnOp',
+    'Key2: sk-proj-12345678\nabcdefghijklmnop\nSubscription',
+    'Dates: 2026-01-01\n2027-01-01 10 days',
+  ].join('\n');
+  assert.throws(() => assertZeroPiiEgress('Step 2\n4532 0151 1283 0366'), PiiAirlockEgressError);
+  assert.throws(() => assertZeroPiiEgress('Section 9.2\n4532 0151 1283 0366'), PiiAirlockEgressError);
+  const trickyScrub = scrubPersonalIdentifiers(trickyMultiline);
+  assert.equal(trickyScrub.redactionCount, 12);
+  assert.ok(trickyScrub.sanitizedText.includes('Step 1\n[CARD_REDACTED_ON_DEVICE]'));
+  assert.ok(trickyScrub.sanitizedText.includes('Step 2\n[CARD_REDACTED_ON_DEVICE]'));
+  assert.ok(trickyScrub.sanitizedText.includes('Section 9.2\n[CARD_REDACTED_ON_DEVICE]'));
+  assert.ok(trickyScrub.sanitizedText.includes('Year 2024\n[CARD_REDACTED_ON_DEVICE]'));
+  assert.ok(
+    trickyScrub.sanitizedText.includes('Dual:\n[CARD_REDACTED_ON_DEVICE]\n[CARD_REDACTED_ON_DEVICE]'),
+  );
+  assert.ok(!trickyScrub.sanitizedText.includes('0366'));
+  assert.ok(trickyScrub.sanitizedText.includes('Year 2026\n      [CARD_REDACTED_ON_DEVICE]'));
+  assert.ok(trickyScrub.sanitizedText.includes('Email\n[EMAIL_REDACTED_ON_DEVICE]'));
+  assert.ok(trickyScrub.sanitizedText.includes('\nSubscription'));
+  assert.ok(trickyScrub.sanitizedText.includes('Dates: 2026-01-01\n2027-01-01 10 days'));
+  assert.ok(!trickyScrub.sanitizedText.includes('dio.org'));
+  assert.ok(!trickyScrub.sanitizedText.includes('abcdefghijklmnop'));
+  assert.doesNotThrow(() =>
+    assertZeroPiiEgress(trickyScrub.sanitizedText, trickyScrub.redactedSpans),
+  );
+
+  // 2. Exact Red-Team Probe P2 + all 6 non-punctuation TJ -300 splits (ID, sk-proj, AKIA prefix, phone tail, SSN group, masked card, mixed-case email, @domain)
+  const tjSplitStream = [
+    'BT /F1 11 Tf',
+    '[(Contract Terms Clause for ID 110101)-300(19900307451X Key sk-proj-AbCdEfGh)-300(1234567890IjKlMnOp Email alex)-300(rivera@studio.org)] TJ',
+    '0 -16 Td [(Tel: (415) 890-23)-300(11 SSN: 12)-300(3-45-6789 Card: **** **** **** 12)-300(34 AWS: AK)-300(IAIOSFODNN7EXAMPLE)] TJ',
+    '0 -16 Td [(Upper: Alex)-300(Rivera@studio.org Dom: alex@stu)-300(dio.org contact)-300(support@studio.org)-300(Section 9.2 applies.)] TJ',
+    'ET',
+  ].join('\n');
+  const tjSplitPdf = buildRealFlatePdfBase64(tjSplitStream);
+  const tjSplitAudit = inspectAndScrubPdfPayload(tjSplitPdf);
+  assert.equal(tjSplitAudit.redactionCount, 10);
+  assert.ok(!tjSplitAudit.scrubbedExtractedText.includes('110101'));
+  assert.ok(!tjSplitAudit.scrubbedExtractedText.includes('19900307451X'));
+  assert.ok(!tjSplitAudit.scrubbedExtractedText.includes('AbCdEfGh'));
+  assert.ok(!tjSplitAudit.scrubbedExtractedText.includes('1234567890IjKlMnOp'));
+  assert.ok(!tjSplitAudit.scrubbedExtractedText.includes('IAIOSFODNN7EXAMPLE'));
+  assert.ok(!tjSplitAudit.scrubbedExtractedText.includes('890-23'));
+  assert.ok(!tjSplitAudit.scrubbedExtractedText.includes('3-45-6789'));
+  assert.ok(!tjSplitAudit.scrubbedExtractedText.includes('**** 12'));
+  assert.ok(!tjSplitAudit.scrubbedExtractedText.includes('Alex '));
+  assert.ok(!tjSplitAudit.scrubbedExtractedText.includes('dio.org'));
+  assert.ok(tjSplitAudit.scrubbedExtractedText.includes('Email [EMAIL_REDACTED_ON_DEVICE]'));
+  assert.ok(tjSplitAudit.scrubbedExtractedText.includes('contact [EMAIL_REDACTED_ON_DEVICE]'));
+  assert.ok(tjSplitAudit.scrubbedExtractedText.includes('Section 9.2 applies.'));
+
+  // 3. Cross-origin CORS error, empty Content-Type, or non-OK response on extensionless external URL MUST Fail-Closed (never leak to urlContext)
+  const { probeExtensionlessUrlForPdfAirlock, fetchAndScrubVerifiedExternalUrl } = await import(
+    '../src/core/piiAirlockGuard.ts'
+  );
+  const { ClearSightHybridClient } = await import('../src/core/hybridAiClient.ts');
+  const { createUnassumedOfferContext } = await import('../src/core/billingCliffEngine.ts');
+  const prevFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => {
+      throw new TypeError('Failed to fetch (CORS blocked)');
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () => probeExtensionlessUrlForPdfAirlock('https://docs.vendor.example/contracts/download?id=9912'),
+      PdfAirlockExtractionError,
+    );
+
+    // Empty Content-Type header MUST ALSO Fail-Closed!
+    globalThis.fetch = (async () => {
+      const resp = new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), { status: 200 });
+      resp.headers.delete('content-type');
+      return resp;
+    }) as typeof fetch;
+    await assert.rejects(
+      () => probeExtensionlessUrlForPdfAirlock('https://docs.vendor.example/opaque-binary'),
+      PdfAirlockExtractionError,
+    );
+
+    const client = new ClearSightHybridClient({ app: null });
+    await assert.rejects(
+      () =>
+        client.runCloudContractActuary({
+          offer: createUnassumedOfferContext(),
+          rawTermsText: '',
+          externalTermsUrl: 'https://docs.vendor.example/opaque-binary',
+          unassumedOffer: true,
+          forceFreshCloud: true,
+        }),
+      PdfAirlockExtractionError,
+    );
+
+    // CORS-accessible HTML page fetches ONCE and scrubs embedded PII locally without reconnecting via urlContext
+    let htmlFetchCalls = 0;
+    globalThis.fetch = (async () => {
+      htmlFetchCalls++;
+      return new Response('<html><body>Subscription Terms Section 9.2 contact alex@studio.org</body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      });
+    }) as typeof fetch;
+    const htmlProbe = await probeExtensionlessUrlForPdfAirlock('https://merchant.example/legal/terms');
+    assert.equal(htmlProbe, null);
+
+    htmlFetchCalls = 0;
+    const verifiedHtml = await fetchAndScrubVerifiedExternalUrl(
+      'https://merchant.example/legal/terms?user=bob%40studio.org',
+    );
+    assert.equal(htmlFetchCalls, 1);
+    assert.equal(verifiedHtml.redactionCount, 1);
+    assert.equal(verifiedHtml.urlRedactionCount, 1);
+    assert.ok(!verifiedHtml.scrubbedPlainText.includes('alex@studio.org'));
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 });

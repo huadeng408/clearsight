@@ -27,7 +27,7 @@ export const ActuaryProofModal: React.FC<ActuaryProofModalProps> = ({
   });
 
   return (
-    <div className="cs-modal-backdrop" onClick={onClose} role="dialog" aria-modal="true">
+    <div className="cs-modal-backdrop" onClick={onClose} role="dialog" aria-modal="true" data-cs-ignore="true">
       <div className="cs-modal-panel" onClick={(e) => e.stopPropagation()}>
         <div className="cs-modal-header">
           <div>

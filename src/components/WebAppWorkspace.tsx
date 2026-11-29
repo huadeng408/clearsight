@@ -8,11 +8,8 @@ import {
   inferAddonRecurrenceFromCopy,
 } from '../core/billingCliffEngine.ts';
 import {
-  fetchAndScrubRemotePdfAirlock,
+  fetchAndScrubVerifiedExternalUrl,
   inspectAndScrubPdfPayload,
-  isPdfExternalUrl,
-  probeExtensionlessUrlForPdfAirlock,
-  sanitizeExternalUrlForAirlock,
   scrubPersonalIdentifiers,
 } from '../core/piiAirlockGuard.ts';
 import { formatStage1EnginePill, formatStage2EnginePill } from '../core/telemetryLabels.ts';
@@ -185,7 +182,6 @@ export const WebAppWorkspace: React.FC = () => {
     void webHybridClient.warmupDeviceModel(modePref);
     try {
       const isUrl = /^https?:\/\/\S+$/i.test(trimmed);
-      const isRemotePdfUrl = isUrl && isPdfExternalUrl(trimmed);
       // If user submits an external URL, discard any previously attached PDF so inputs never cross-contaminate!
       const pdfB64ForRun = isUrl ? null : attachedPdfBase64;
       const pdfNameForRun = isUrl ? null : attachedPdfName;
@@ -206,24 +202,14 @@ export const WebAppWorkspace: React.FC = () => {
 
       let safeUrl: string | null = null;
       let resolvedRemotePdf = false;
-      if (isRemotePdfUrl) {
-        const remotePdf = await fetchAndScrubRemotePdfAirlock(trimmed);
-        totalRedactions += remotePdf.redactionCount + remotePdf.urlRedactionCount;
-        scrubbedCombinedTerms = remotePdf.scrubbedExtractedText;
-        resolvedRemotePdf = true;
+      let resolvedExternalUrlLabel: string | null = null;
+      if (isUrl) {
+        const fetchedUrl = await fetchAndScrubVerifiedExternalUrl(trimmed);
+        totalRedactions += fetchedUrl.redactionCount + fetchedUrl.urlRedactionCount;
+        scrubbedCombinedTerms = fetchedUrl.scrubbedPlainText;
+        resolvedRemotePdf = fetchedUrl.isPdf;
+        resolvedExternalUrlLabel = trimmed;
         safeUrl = null;
-      } else if (isUrl) {
-        const urlScrub = sanitizeExternalUrlForAirlock(trimmed);
-        totalRedactions += urlScrub.redactionCount;
-        const probedPdf = await probeExtensionlessUrlForPdfAirlock(trimmed);
-        if (probedPdf) {
-          totalRedactions += probedPdf.redactionCount;
-          scrubbedCombinedTerms = probedPdf.scrubbedExtractedText;
-          resolvedRemotePdf = true;
-          safeUrl = null;
-        } else {
-          safeUrl = urlScrub.sanitizedText;
-        }
       }
 
       // Extract explicit prices ONLY from user-supplied text/PDF; NEVER inherit demo specimen prices!
@@ -249,21 +235,19 @@ export const WebAppWorkspace: React.FC = () => {
       }
 
       const nextSourceKind: 'url' | 'pdf' | 'text' =
-        pdfB64ForRun || resolvedRemotePdf ? 'pdf' : safeUrl ? 'url' : 'text';
+        pdfB64ForRun || resolvedRemotePdf ? 'pdf' : resolvedExternalUrlLabel ? 'url' : 'text';
       setIsCustomAudit(true);
       setCustomSourceKind(nextSourceKind);
       setCustomRedactionCount(totalRedactions);
-      setCustomAuditedUrl(safeUrl);
-      setActiveTermsText(
-        safeUrl ? `Audited external URL via Gemini urlContext: ${safeUrl}` : scrubbedCombinedTerms,
-      );
+      setCustomAuditedUrl(null);
+      setActiveTermsText(scrubbedCombinedTerms);
       setCustomBannerTitle(
         pdfNameForRun
           ? `PDF Audit: ${pdfNameForRun}`
           : resolvedRemotePdf
             ? 'Remote PDF Audit (Scrubbed Locally)'
-            : safeUrl
-              ? safeUrl
+            : resolvedExternalUrlLabel
+              ? 'External Terms Audit (Scrubbed Locally)'
               : scrubbedCombinedTerms.slice(0, 52),
       );
       setActiveOffer(customOffer);
@@ -657,7 +641,7 @@ export const WebAppWorkspace: React.FC = () => {
         </section>
 
         {/* STAGE 2: CLOUD CONTRACT ACTUARY */}
-        <section className="cs-stage-card" aria-label="Stage 2 Cloud Contract Actuary">
+        <section className="cs-stage-card" aria-label="Stage 2 Cloud Contract Actuary" data-cs-ignore="true">
           <div className="cs-stage-header">
             <span className="cs-stage-kicker">
               <span className="cs-step-badge">2</span>

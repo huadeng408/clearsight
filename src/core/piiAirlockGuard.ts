@@ -52,17 +52,213 @@ export function passesLuhnCheck(digitsOnly: string): boolean {
   return sum % 10 === 0;
 }
 
-const EMAIL_RE =
-  /(?<![$€£¥§A-Za-z0-9])[A-Za-z0-9%]{1,32}(?:(?:[.+_-]+|\s{1,3}\.\s{0,3}|\s{0,3}[+_-]+\s{0,3})[A-Za-z0-9%]{1,32}){0,6}\s{0,6}@\s{0,6}[A-Za-z0-9]{1,63}(?:\s{0,3}-\s{0,3}[A-Za-z0-9]{1,63}){0,4}(?:(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}|\s{0,4}\.\s{0,4}[A-Za-z]{2,24})\b/g;
+const EMAIL_ATOM_SRC = '[A-Za-z0-9%]{1,24}(?:\\r?\\n[ \\t]{0,6}[A-Za-z0-9%]{1,24})?';
+const EMAIL_RE = new RegExp(
+  `(?<![$€£¥§A-Za-z0-9])${EMAIL_ATOM_SRC}(?:(?:[.+_-]+|\\s{1,3}\\.\\s{0,3}|\\s{0,3}[+_-]+\\s{0,3})${EMAIL_ATOM_SRC}){0,6}\\s{0,6}@\\s{0,6}[A-Za-z0-9]{1,32}(?:\\r?\\n[ \\t]{0,6}[A-Za-z0-9]{1,32})?(?:\\s{0,3}-\\s{0,3}[A-Za-z0-9]{1,63}){0,4}(?:(?:\\.[A-Za-z0-9-]{1,63}){0,8}\\.[A-Za-z]{2,24}|\\s{0,4}\\.\\s{0,4}[A-Za-z]{2,24})\\b`,
+  'g',
+);
 const SSN_RE = /(?<!\d)\d{3}\s{0,4}-\s{0,4}\d{2}\s{0,4}-\s{0,4}\d{4}(?!\d)/g;
-const CN_ID_RE = /(?<!\d)\d{17}[\dXx](?![0-9A-Za-z])/g;
+const GB_CN_ID_STRICT_RE =
+  /^[1-8]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]$/;
+const NUMERIC_CREDENTIAL_CLUSTER_RE =
+  /(?<![$€£¥§\d.])\d(?:(?:[ \t-]{0,6}|[ \t-]{0,2}\r?\n[ \t]{0,16})\d){12,31}(?:(?:[ \t-]{0,2}|[ \t-]{0,2}\r?\n[ \t]{0,16})[Xx](?![0-9A-Za-z]))?(?!\d)/g;
 const MASKED_CARD_TAIL_RE =
-  /(?:••••|\*{4}|xxxx)[\s-]*(?:••••|\*{4}|xxxx)?[\s-]*(?:••••|\*{4}|xxxx)?[\s-]*\d{4}\b/gi;
-const CANDIDATE_CARD_RE = /(?<!\d)(?:\d[ -]*?){13,19}(?!\d)/g;
+  /(?:••••|\*{4}|xxxx)[\s-]{0,6}(?:••••|\*{4}|xxxx)?[\s-]{0,6}(?:••••|\*{4}|xxxx)?[\s-]{0,6}\d{4}\b/gi;
 const PHONE_RE =
-  /(?:\+\d{1,3}(?:[ \t]*[.-][ \t]*|\s+)?)?\(?\d{3}\)?(?:[ \t]*[.-][ \t]*|\s+)\d{3}(?:[ \t]*[.-][ \t]*|\s+)\d{4}\b/g;
-const SECRET_KEY_RE =
-  /\b(?:sk-(?:[A-Za-z0-9]|\s{0,2}[_-]\s{0,2}[A-Za-z0-9]){16,96}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{33}|ghp_[A-Za-z0-9]{20,})\b/g;
+  /(?:\+\d{1,3}(?:[ \t]{0,4}[.-][ \t]{0,4}(?:\r?\n[ \t]{0,6})?|[ \t]{0,4}\r?\n[ \t]{0,6}|[ \t]{1,6})?)?\(?\d{3}\)?(?:[ \t]{0,4}[.-][ \t]{0,4}(?:\r?\n[ \t]{0,6})?|[ \t]{0,4}\r?\n[ \t]{0,6}|[ \t]{1,6})\d{3}(?:[ \t]{0,4}[.-][ \t]{0,4}(?:\r?\n[ \t]{0,6})?|[ \t]{0,4}\r?\n[ \t]{0,6}|[ \t]{1,6})\d{4}\b/g;
+const SECRET_CONT_GUARD =
+  '(?=[A-Za-z0-9_-]*(?:\\d|[a-z][A-Z]|[A-Z][a-z][A-Z]|[_-])|[A-Za-z0-9_-]{10,64})';
+const SECRET_KEY_RE = new RegExp(
+  `\\b(?:sk-(?:[A-Za-z0-9]|\\s{0,2}[_-]\\s{0,2}[A-Za-z0-9]){2,96}(?:(?:[ \\t]{1,3}|\\r?\\n[ \\t]{0,8})${SECRET_CONT_GUARD}[A-Za-z0-9_-]{4,64}){0,4}|AKIA(?:[ \\t]{0,2}|\\r?\\n[ \\t]{0,8})?[0-9A-Z]{4,16}(?:(?:[ \\t]{1,3}|\\r?\\n[ \\t]{0,8})[0-9A-Z]{4,16}){0,3}|AIza(?:[ \\t]{0,2}|\\r?\\n[ \\t]{0,8})?[0-9A-Za-z_-]{6,35}(?:(?:[ \\t]{1,3}|\\r?\\n[ \\t]{0,8})${SECRET_CONT_GUARD}[0-9A-Za-z_-]{4,35}){0,3}|ghp_(?:[ \\t]{0,2}|\\r?\\n[ \\t]{0,8})?[A-Za-z0-9]{6,64}(?:(?:[ \\t]{1,3}|\\r?\\n[ \\t]{0,8})${SECRET_CONT_GUARD}[A-Za-z0-9]{4,64}){0,3})\\b`,
+  'g',
+);
+
+const ENGLISH_PROSE_CONTINUATION_WORDS = new Set([
+  'subscription',
+  'cancellation',
+  'termination',
+  'modification',
+  'confidential',
+  'organization',
+  'registration',
+  'jurisdiction',
+  'arbitration',
+  'indemnification',
+  'representative',
+  'automatically',
+  'international',
+  'responsibility',
+  'documentation',
+  'communication',
+  'administration',
+  'authorization',
+  'nonrefundable',
+  'installments',
+  'installment',
+  'applicable',
+  'provisions',
+  'agreement',
+]);
+
+const EMAIL_LEAD_STOPLIST = new Set([
+  'email',
+  'e-mail',
+  'mailto',
+  'contact',
+  'reach',
+  'write',
+  'send',
+  'notify',
+  'to',
+  'at',
+  'from',
+  'by',
+  'via',
+  'for',
+  'and',
+  'or',
+  'of',
+  'in',
+  'on',
+  'is',
+  'as',
+  'cc',
+  'bcc',
+  'user',
+  'account',
+  'address',
+  'notice',
+  'notices',
+  'support',
+  'billing',
+  'legal',
+  'subscriber',
+  'customer',
+  'client',
+  'member',
+  'dear',
+  'hello',
+  'attn',
+  'attention',
+  'name',
+  'signed',
+  'author',
+  'owner',
+  'admin',
+  'agent',
+]);
+
+function trimSecretMatchProseTail(raw: string): string {
+  const parts = raw.split(/([ \t]+|\r?\n[ \t]*)/);
+  if (parts.length <= 1) return raw;
+  let end = parts.length;
+  while (end >= 3) {
+    const lastSeg = parts[end - 1];
+    if (
+      /^[A-Za-z]+$/.test(lastSeg) &&
+      (ENGLISH_PROSE_CONTINUATION_WORDS.has(lastSeg.toLowerCase()) || /^[A-Z][a-z]+$/.test(lastSeg))
+    ) {
+      end -= 2;
+    } else {
+      break;
+    }
+  }
+  return parts.slice(0, end).join('');
+}
+
+function isValidSecretKeyMatch(raw: string): boolean {
+  const compact = raw.replace(/\s+/g, '');
+  if (compact.startsWith('AKIA')) return compact.length === 20;
+  if (compact.startsWith('AIza')) return compact.length === 39;
+  if (compact.startsWith('ghp_')) return compact.length >= 24;
+  if (compact.startsWith('sk-')) return compact.length >= 19;
+  return false;
+}
+
+interface NumericSpanHit {
+  start: number;
+  end: number;
+  kind: 'cn_id' | 'card';
+  raw: string;
+}
+
+function scanNumericClusterForCredentials(cluster: string): NumericSpanHit[] {
+  const chunks: Array<{ start: number; end: number; raw: string }> = [];
+  const chunkRe = /[0-9Xx]+/g;
+  let m: RegExpExecArray | null;
+  while ((m = chunkRe.exec(cluster)) !== null) {
+    chunks.push({ start: m.index, end: m.index + m[0].length, raw: m[0] });
+  }
+
+  const bestAtStart = new Array<{ endIdx: number; len: number; kind: 'cn_id' | 'card' } | null>(
+    chunks.length,
+  ).fill(null);
+
+  for (let i = 0; i < chunks.length; i++) {
+    let matchedEndIdx = -1;
+    let matchedLen = 0;
+    let matchedKind: 'cn_id' | 'card' = 'card';
+    let concat = '';
+    for (let j = i; j < chunks.length; j++) {
+      concat += chunks[j].raw;
+      if (concat.length > 19) break;
+      if (concat.length === 18 && GB_CN_ID_STRICT_RE.test(concat)) {
+        matchedEndIdx = j;
+        matchedLen = 18;
+        matchedKind = 'cn_id';
+        break;
+      }
+      if (concat.length >= 13 && /^\d+$/.test(concat) && passesLuhnCheck(concat)) {
+        matchedEndIdx = j;
+        matchedLen = concat.length;
+        matchedKind = 'card';
+      }
+    }
+    if (matchedEndIdx >= i) {
+      bestAtStart[i] = { endIdx: matchedEndIdx, len: matchedLen, kind: matchedKind };
+    }
+  }
+
+  const countNewlinesBetween = (fromChar: number, toChar: number): number => {
+    let n = 0;
+    for (let p = fromChar; p < toChar; p++) {
+      if (cluster.charCodeAt(p) === 10) n++;
+    }
+    return n;
+  };
+
+  const hits: NumericSpanHit[] = [];
+  let i = 0;
+  while (i < chunks.length) {
+    const curr = bestAtStart[i];
+    if (!curr) {
+      i++;
+      continue;
+    }
+    const currNewlines = countNewlinesBetween(chunks[i].start, chunks[curr.endIdx].end);
+    let supersededByBetter = false;
+    for (let k = i + 1; k <= curr.endIdx; k++) {
+      const alt = bestAtStart[k];
+      if (!alt || alt.endIdx <= curr.endIdx || (alt.kind !== 'cn_id' && alt.len < curr.len)) {
+        continue;
+      }
+      const altNewlines = countNewlinesBetween(chunks[k].start, chunks[alt.endIdx].end);
+      if (chunks[i].raw.length <= 3 || altNewlines < currNewlines) {
+        supersededByBetter = true;
+        break;
+      }
+    }
+    if (supersededByBetter) {
+      i++;
+      continue;
+    }
+    const start = chunks[i].start;
+    const end = chunks[curr.endIdx].end;
+    hits.push({ start, end, kind: curr.kind, raw: cluster.slice(start, end) });
+    i = curr.endIdx + 1;
+  }
+  return hits;
+}
 
 export function scrubPersonalIdentifiers(rawText: string): ScrubbedTextResult {
   const redactedSpans: string[] = [];
@@ -80,15 +276,43 @@ export function scrubPersonalIdentifiers(rawText: string): ScrubbedTextResult {
     });
   };
 
-  replaceAndRecord(SECRET_KEY_RE, '[SECRET_REDACTED_ON_DEVICE]');
-  replaceAndRecord(EMAIL_RE, '[EMAIL_REDACTED_ON_DEVICE]');
-  replaceAndRecord(SSN_RE, '[ID_REDACTED_ON_DEVICE]');
-  replaceAndRecord(CN_ID_RE, '[ID_REDACTED_ON_DEVICE]');
-  replaceAndRecord(MASKED_CARD_TAIL_RE, '[CARD_REDACTED_ON_DEVICE]');
-  replaceAndRecord(CANDIDATE_CARD_RE, '[CARD_REDACTED_ON_DEVICE]', (m) => {
-    const digits = m.replace(/\D/g, '');
-    return passesLuhnCheck(digits);
+  text = text.replace(SECRET_KEY_RE, (match) => {
+    const trimmedKey = trimSecretMatchProseTail(match);
+    if (!isValidSecretKeyMatch(trimmedKey)) return match;
+    const tail = match.slice(trimmedKey.length);
+    redactedSpans.push(trimmedKey.trim());
+    return `[SECRET_REDACTED_ON_DEVICE]${tail}`;
   });
+
+  text = text.replace(EMAIL_RE, (match) => {
+    const leadMatch = match.match(/^([A-Za-z]+)(\r?\n[ \t]*)/);
+    if (leadMatch && EMAIL_LEAD_STOPLIST.has(leadMatch[1].toLowerCase())) {
+      const actualEmail = match.slice(leadMatch[0].length);
+      redactedSpans.push(actualEmail.trim());
+      return `${leadMatch[0]}[EMAIL_REDACTED_ON_DEVICE]`;
+    }
+    redactedSpans.push(match.trim());
+    return '[EMAIL_REDACTED_ON_DEVICE]';
+  });
+
+  replaceAndRecord(SSN_RE, '[ID_REDACTED_ON_DEVICE]');
+  replaceAndRecord(MASKED_CARD_TAIL_RE, '[CARD_REDACTED_ON_DEVICE]');
+
+  text = text.replace(NUMERIC_CREDENTIAL_CLUSTER_RE, (cluster) => {
+    const hits = scanNumericClusterForCredentials(cluster);
+    if (hits.length === 0) return cluster;
+    let rebuilt = '';
+    let cursor = 0;
+    for (const hit of hits) {
+      rebuilt += cluster.slice(cursor, hit.start);
+      rebuilt += hit.kind === 'cn_id' ? '[ID_REDACTED_ON_DEVICE]' : '[CARD_REDACTED_ON_DEVICE]';
+      redactedSpans.push(hit.raw.trim());
+      cursor = hit.end;
+    }
+    rebuilt += cluster.slice(cursor);
+    return rebuilt;
+  });
+
   replaceAndRecord(PHONE_RE, '[PHONE_REDACTED_ON_DEVICE]');
 
   return {
@@ -290,32 +514,161 @@ export async function fetchAndScrubRemotePdfAirlock(
   };
 }
 
+function stripHtmlToPlainText(rawHtml: string): string {
+  return rawHtml
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, ' ')
+    .replace(/<script\b[^<>]*>[\s\S]*?(?:<\/script\s*>|$)/gi, ' ')
+    .replace(/<style\b[^<>]*>[\s\S]*?(?:<\/style\s*>|$)/gi, ' ')
+    .replace(/<svg\b[^<>]*>[\s\S]*?(?:<\/svg\s*>|$)/gi, ' ')
+    .replace(/<noscript\b[^<>]*>[\s\S]*?(?:<\/noscript\s*>|$)/gi, ' ')
+    .replace(/<[^<>]+>/g, ' ')
+    .replace(/&#x([0-9a-f]{1,6});/gi, (m, hex: string) => {
+      const cp = parseInt(hex, 16);
+      return cp >= 0x20 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    })
+    .replace(/&#(\d{1,7});/g, (m, dec: string) => {
+      const cp = parseInt(dec, 10);
+      return cp >= 0x20 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    })
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&sect;/gi, '§')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/gi, '&')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160000);
+}
+
+export interface VerifiedExternalUrlResult {
+  scrubbedPlainText: string;
+  redactedSpans: string[];
+  redactionCount: number;
+  urlRedactedSpans: string[];
+  urlRedactionCount: number;
+  isPdf: boolean;
+}
+
 /**
- * Probes an extensionless external URL: if CORS-accessible and serving `application/pdf` or `%PDF-`,
- * enforces local `inspectAndScrubPdfPayload` Fail-Closed; returns `null` on normal HTML or CORS-opaque pages.
+ * Fetches an external URL once and enforces strict local Fail-Closed MIME & PII scrubbing
+ * so neither raw PDFs nor unredacted HTML pages ever reconnect via cloud `urlContext`.
  */
-export async function probeExtensionlessUrlForPdfAirlock(
+export async function fetchAndScrubVerifiedExternalUrl(
   rawUrl: string,
-): Promise<PdfAirlockInspectionResult | null> {
+): Promise<VerifiedExternalUrlResult> {
+  const urlScrub = sanitizeExternalUrlForAirlock(rawUrl);
+  if (urlScrub.isPdfUrl) {
+    const pdfRes = await fetchAndScrubRemotePdfAirlock(rawUrl);
+    return {
+      scrubbedPlainText: pdfRes.scrubbedExtractedText,
+      redactedSpans: pdfRes.redactedSpans,
+      redactionCount: pdfRes.redactionCount,
+      urlRedactedSpans: pdfRes.urlRedactedSpans,
+      urlRedactionCount: pdfRes.urlRedactionCount,
+      isPdf: true,
+    };
+  }
+
   let res: Response;
   try {
     res = await fetch(rawUrl.trim(), { credentials: 'omit' });
   } catch {
-    return null;
-  }
-  if (!res.ok) return null;
-  const contentType = res.headers?.get('content-type') ?? '';
-  const rawBytes = new Uint8Array(await res.arrayBuffer());
-  const headLatin = uint8ToLatin1(rawBytes.subarray(0, Math.min(rawBytes.length, 1024)));
-  if (!/application\/pdf/i.test(contentType) && !headLatin.includes('%PDF-')) {
-    return null;
-  }
-  if (rawBytes.byteLength > 8 * 1024 * 1024) {
     throw new PdfAirlockExtractionError(
-      'PDF Airlock blocked egress: external PDF response exceeds 8 MB local inspection limit (Fail-Closed).',
+      'Airlock blocked egress: cross-origin URL cannot be verified locally due to CORS (cannot rule out unredacted PDF). Download and attach the PDF or paste the contract text directly.',
     );
   }
-  return inspectAndScrubPdfPayload(uint8ToBase64(rawBytes));
+  if (!res.ok) {
+    throw new PdfAirlockExtractionError(
+      `Airlock blocked egress: external URL returned HTTP ${res.status} and MIME could not be verified locally (Fail-Closed).`,
+    );
+  }
+
+  const contentType = (res.headers?.get('content-type') ?? '').trim();
+  const rawBytes = new Uint8Array(await res.arrayBuffer());
+  const headLatin = uint8ToLatin1(rawBytes.subarray(0, Math.min(rawBytes.length, 4096)));
+  if (/application\/pdf/i.test(contentType) || headLatin.includes('%PDF-')) {
+    if (rawBytes.byteLength > 8 * 1024 * 1024) {
+      throw new PdfAirlockExtractionError(
+        'PDF Airlock blocked egress: external PDF response exceeds 8 MB local inspection limit (Fail-Closed).',
+      );
+    }
+    const pdfAudit = inspectAndScrubPdfPayload(uint8ToBase64(rawBytes));
+    return {
+      scrubbedPlainText: pdfAudit.scrubbedExtractedText,
+      redactedSpans: pdfAudit.redactedSpans,
+      redactionCount: pdfAudit.redactionCount,
+      urlRedactedSpans: urlScrub.redactedSpans,
+      urlRedactionCount: urlScrub.redactionCount,
+      isPdf: true,
+    };
+  }
+
+  if (!contentType || !/^(?:text\/|application\/(?:xhtml\+xml|xml|json)\b)/i.test(contentType)) {
+    throw new PdfAirlockExtractionError(
+      `Airlock blocked egress: missing or non-text external MIME "${contentType ? contentType.split(';')[0].trim() : 'unknown'}" (Fail-Closed).`,
+    );
+  }
+  if (rawBytes.byteLength > 10 * 1024 * 1024) {
+    throw new PdfAirlockExtractionError(
+      'Airlock blocked egress: external document exceeds 10 MB local inspection limit (Fail-Closed).',
+    );
+  }
+
+  const plain = stripHtmlToPlainText(new TextDecoder('utf-8').decode(rawBytes));
+  const scrubbed = scrubPersonalIdentifiers(plain);
+  assertZeroPiiEgress(scrubbed.sanitizedText, [...urlScrub.redactedSpans, ...scrubbed.redactedSpans]);
+  return {
+    scrubbedPlainText: scrubbed.sanitizedText,
+    redactedSpans: scrubbed.redactedSpans,
+    redactionCount: scrubbed.redactionCount,
+    urlRedactedSpans: urlScrub.redactedSpans,
+    urlRedactionCount: urlScrub.redactionCount,
+    isPdf: false,
+  };
+}
+
+/**
+ * Probes an extensionless external URL locally before allowing cloud egress:
+ * - Invalid URLs, cross-origin CORS errors, HTTP failures, empty `Content-Type`, or non-text binary MIME types FAIL CLOSED.
+ * - `application/pdf` or `%PDF-` responses are decompressed & scrubbed locally via `inspectAndScrubPdfPayload`.
+ * - Explicitly verified `text/*`, `application/xhtml+xml`, `application/xml`, or `application/json` pages return `null`.
+ */
+export async function probeExtensionlessUrlForPdfAirlock(
+  rawUrl: string,
+): Promise<PdfAirlockInspectionResult | null> {
+  sanitizeExternalUrlForAirlock(rawUrl);
+  let res: Response;
+  try {
+    res = await fetch(rawUrl.trim(), { credentials: 'omit' });
+  } catch {
+    throw new PdfAirlockExtractionError(
+      'Airlock blocked egress: cross-origin URL cannot be verified locally due to CORS (cannot rule out unredacted PDF). Download and attach the PDF or paste the contract text directly.',
+    );
+  }
+  if (!res.ok) {
+    throw new PdfAirlockExtractionError(
+      `Airlock blocked egress: external URL returned HTTP ${res.status} and MIME could not be verified locally (Fail-Closed).`,
+    );
+  }
+  const contentType = (res.headers?.get('content-type') ?? '').trim();
+  const rawBytes = new Uint8Array(await res.arrayBuffer());
+  const headLatin = uint8ToLatin1(rawBytes.subarray(0, Math.min(rawBytes.length, 4096)));
+  if (/application\/pdf/i.test(contentType) || headLatin.includes('%PDF-')) {
+    if (rawBytes.byteLength > 8 * 1024 * 1024) {
+      throw new PdfAirlockExtractionError(
+        'PDF Airlock blocked egress: external PDF response exceeds 8 MB local inspection limit (Fail-Closed).',
+      );
+    }
+    return inspectAndScrubPdfPayload(uint8ToBase64(rawBytes));
+  }
+  if (!contentType || !/^(?:text\/|application\/(?:xhtml\+xml|xml|json)\b)/i.test(contentType)) {
+    throw new PdfAirlockExtractionError(
+      `Airlock blocked egress: missing or non-text external MIME "${contentType ? contentType.split(';')[0].trim() : 'unknown'}" (Fail-Closed).`,
+    );
+  }
+  return null;
 }
 
 function decodeAsciiHexBytes(src: Uint8Array): Uint8Array {
@@ -1116,6 +1469,74 @@ function extractPageTextOperators(
       if (/[a-z0-9]\.$/.test(left) && /^[a-z0-9]/.test(right)) return true;
       if (/[A-Z]{2,}\.$/.test(left) && /^[A-Z]{2,}/.test(right)) return true;
     }
+    const leftDigits = left.match(/(?:^|\D)(\d{3,17})$/)?.[1];
+    const rightDigits = right.match(/^(\d{3,17}[\dXx]?)(?![0-9A-Za-z])/)?.[1];
+    if (leftDigits && rightDigits) {
+      const totalLen = leftDigits.length + rightDigits.length;
+      if (totalLen >= 13 && totalLen <= 19) return true;
+    }
+    if (
+      (/(?:\(\d{3}\)|\b\d{3})[ \t.-]+\d{3}[ \t.-]+\d{1,3}$/.test(left) && /^\d{1,3}\b/.test(right)) ||
+      (/(?:\(\d{3}\)|\b\d{3})[ \t.-]+\d{1,2}$/.test(left) && /^\d{1,2}[ \t.-]+\d{4}\b/.test(right))
+    ) {
+      return true;
+    }
+    if (
+      (/(?:^|\D)\d{1,2}$/.test(left) && /^\d{1,2}-\d{2}-\d{4}\b/.test(right)) ||
+      (/\b\d{3}-\d$/.test(left) && /^\d-\d{4}\b/.test(right)) ||
+      (/\b\d{3}-\d{2}-\d{1,3}$/.test(left) && /^\d{1,3}\b/.test(right))
+    ) {
+      return true;
+    }
+    if (
+      /(?:••••|\*{4}|xxxx)[\s-]*(?:(?:••••|\*{4}|xxxx)[\s-]*){0,2}\d{1,3}$/i.test(left) &&
+      /^\d{1,3}\b/.test(right)
+    ) {
+      return true;
+    }
+    if (
+      (/(?:^|\s)AK$/.test(left) && /^IA[0-9A-Z]{8,}/.test(right)) ||
+      (/(?:^|\s)AI$/.test(left) && /^za[0-9A-Za-z_-]{10,}/.test(right)) ||
+      (/(?:^|\s)sk$/i.test(left) && /^-[A-Za-z0-9_-]{6,}/.test(right)) ||
+      (/(?:^|\s)gh$/.test(left) && /^p_[A-Za-z0-9]{8,}/.test(right))
+    ) {
+      return true;
+    }
+    const leftKey = left.match(
+      /(?:^|\s)(sk-[A-Za-z0-9_-]{1,80}|AKIA[0-9A-Z]{0,16}|AIza[0-9A-Za-z_-]{0,35}|ghp_[A-Za-z0-9]{0,60})$/,
+    )?.[1];
+    const rightTok = right.match(/^(\S+)/)?.[1] ?? '';
+    if (leftKey && rightTok) {
+      if (
+        leftKey.startsWith('AKIA') &&
+        /^[0-9A-Z]+$/.test(rightTok) &&
+        leftKey.length + rightTok.length <= 20
+      ) {
+        return true;
+      }
+      if (
+        !leftKey.startsWith('AKIA') &&
+        /^[A-Za-z0-9_-]+$/.test(rightTok) &&
+        (/(?:\d|[a-z][A-Z]|[A-Z][a-z][A-Z]|[_-])/.test(rightTok) ||
+          (rightTok.length >= 10 && !ENGLISH_PROSE_CONTINUATION_WORDS.has(rightTok.toLowerCase())))
+      ) {
+        return true;
+      }
+    }
+    if (
+      /@[A-Za-z0-9-]{1,63}$/.test(left) &&
+      /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}\b/.test(right)
+    ) {
+      return true;
+    }
+    const leftLocal = left.match(/(?:^|\s)([A-Za-z0-9._+-]{2,24})$/)?.[1];
+    if (
+      leftLocal &&
+      !EMAIL_LEAD_STOPLIST.has(leftLocal.toLowerCase()) &&
+      /^[A-Za-z0-9._+-]{1,32}@/.test(right)
+    ) {
+      return true;
+    }
     return false;
   };
 
@@ -1724,25 +2145,34 @@ export function assertZeroPiiEgress(outboundPayloadText: string, knownPrivateSpa
   const variants = Array.from(new Set([outboundPayloadText, decodedPercent, decodedPlus]));
 
   for (const variant of variants) {
-    const normalizedOut = variant.normalize('NFKC').toLowerCase();
+    const normalizedOut = variant.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ');
     for (const span of knownPrivateSpans) {
-      const clean = span.trim().normalize('NFKC').toLowerCase();
+      const clean = span.trim().normalize('NFKC').toLowerCase().replace(/\s+/g, ' ');
       if (clean.length >= 4 && normalizedOut.includes(clean)) {
         leaked.push(span);
       }
     }
 
-    for (const re of [EMAIL_RE, SECRET_KEY_RE, SSN_RE, CN_ID_RE, PHONE_RE, MASKED_CARD_TAIL_RE]) {
+    for (const re of [EMAIL_RE, SSN_RE, PHONE_RE, MASKED_CARD_TAIL_RE]) {
       const matches = variant.match(re) ?? [];
       for (const item of matches) {
         leaked.push(item);
       }
     }
 
-    const cardCandidates = variant.match(CANDIDATE_CARD_RE) ?? [];
-    for (const cand of cardCandidates) {
-      if (passesLuhnCheck(cand.replace(/\D/g, ''))) {
-        leaked.push(cand);
+    const secretCandidates = variant.match(SECRET_KEY_RE) ?? [];
+    for (const cand of secretCandidates) {
+      const trimmedKey = trimSecretMatchProseTail(cand);
+      if (isValidSecretKeyMatch(trimmedKey)) {
+        leaked.push(trimmedKey);
+      }
+    }
+
+    const numericClusters = variant.match(NUMERIC_CREDENTIAL_CLUSTER_RE) ?? [];
+    for (const cluster of numericClusters) {
+      const hits = scanNumericClusterForCredentials(cluster);
+      for (const hit of hits) {
+        leaked.push(hit.raw);
       }
     }
   }

@@ -519,4 +519,39 @@ test('Seam S4.8: Pre-checked checkbox coverage, initializeDeviceModel() cold-sta
   assert.ok(fullPrompt.includes('Section 9.2'));
   assert.ok(fullPrompt.includes('Section 14.3'));
   assert.ok(fullPrompt.includes('PAGE 24 OF 24'));
+
+  // 6. End-to-end thousands-comma pricing ($1,200 intro, $2,400/yr recurring, +$1,500 pack) into Cloud Actuary prompt & response parser
+  const { extractOfferPricingFromCopy } = await import('../src/core/domClusterResolver.ts');
+  const commaOffer = extractOfferPricingFromCopy(
+    'Start 14-Day Trial: Pay $1,200 today, then $2,400/yr +$1,500 pack',
+  );
+  assert.equal(commaOffer.introPrice, 1200);
+  assert.equal(commaOffer.recurringPrice, 2400);
+  assert.equal(commaOffer.precheckedAddonPrice, 1500);
+  const commaPrompt = buildCloudActuaryPrompt(commaOffer, 'Section 9.2 10-day prior notice.', null);
+  assert.ok(commaPrompt.includes('"introPrice":1200'));
+  assert.ok(commaPrompt.includes('"recurringPrice":2400'));
+  assert.ok(commaPrompt.includes('"precheckedAddonPrice":1500'));
+  const commaParsed = parseVerifiedActuaryResponse({
+    parts: [
+      {
+        executableCode: {
+          code: 'from decimal import Decimal\nimport json\nL1 = Decimal("1200") + Decimal("2400") + Decimal("1500")\nprint("CLEARSIGHT_ACTUARY_JSON:" + json.dumps({"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":float(L1),"jumpRatio":4,"annualMaxExposure":float(L1),"postWindowSteps":[{"month":12,"totalLiability":float(L1)}],"lockTriggerRuleTag":"§9.2 10-Day Lock","clauseRefTag":"§9.2","smokingGunQuote":"10-day notice locks $5,100."}))',
+        },
+      },
+      {
+        codeExecutionResult: {
+          outcome: 'OUTCOME_OK',
+          output: 'CLEARSIGHT_ACTUARY_JSON:{"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":5100.0,"jumpRatio":4,"annualMaxExposure":5100.0,"postWindowSteps":[{"month":12,"totalLiability":5100.0}],"lockTriggerRuleTag":"§9.2 10-Day Lock","clauseRefTag":"§9.2","smokingGunQuote":"10-day notice locks $5,100."}\n',
+        },
+      },
+    ],
+    cacheKey: 'a'.repeat(64),
+    offer: commaOffer,
+    latencyMs: 120,
+    modelUsed: 'gemini-3.5-flash-lite',
+    inferenceSource: 'in_cloud',
+  });
+  assert.equal(commaParsed.advertisedPriceLabel, '$1200.00');
+  assert.equal(commaParsed.jumpRatio, 4);
 });

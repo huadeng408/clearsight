@@ -128,6 +128,8 @@ class MockEl {
     }
     if (s === '[contenteditable="true"]') return this.attrs.get('contenteditable') === 'true';
     if (s === '[contenteditable]') return this.attrs.has('contenteditable');
+    const attrEq = s.match(/^\[([a-zA-Z0-9_-]+)="([^"]*)"\]$/);
+    if (attrEq) return this.attrs.get(attrEq[1]) === attrEq[2];
     return this.tagName === s.toUpperCase();
   }
 
@@ -399,4 +401,200 @@ test('Seam S3.4c: Isolates sibling/nested [contenteditable] PII from unwrapped c
   assert.equal(chipSnap.controls.length, 1);
   assert.equal(chipSnap.controls[0].visibleText, 'Start $0.99 Trial');
   assert.equal(chipSnap.extractedOffer.introPrice, 0.99);
+});
+
+test('Seam S3.4d: resolveActiveDecisionContainer rejects high-z/dialog cookie banners and never collapses checkout cards into child .cs-offer-footer or .cs-equal-grid rows', () => {
+  const cookieBanner = new MockEl({
+    tagName: 'div',
+    id: 'cookie-banner',
+    style: { position: 'fixed', zIndex: '9999' },
+    rect: { width: 900, height: 64 },
+    children: [
+      new MockEl({ tagName: 'p', text: 'We use cookies to keep content free and personalized.' }),
+      new MockEl({ tagName: 'button', text: 'Accept All' }),
+      new MockEl({ tagName: 'button', text: 'Manage Preferences' }),
+    ],
+  });
+
+  const supportWidget = new MockEl({
+    tagName: 'div',
+    id: 'support-widget',
+    style: { position: 'fixed', zIndex: '9998' },
+    rect: { width: 320, height: 180 },
+    children: [
+      new MockEl({ tagName: 'p', text: 'Questions about your free trial?' }),
+      new MockEl({ tagName: 'button', text: 'Live Chat' }),
+      new MockEl({ tagName: 'button', text: 'Cancel' }),
+    ],
+  });
+
+  const cookieDialog = new MockEl({
+    tagName: 'dialog',
+    id: 'cookie-dialog',
+    attrs: { open: 'true' },
+    rect: { width: 420, height: 180 },
+    children: [
+      new MockEl({ tagName: 'p', text: 'Cookie Consent Preferences' }),
+      new MockEl({ tagName: 'button', text: 'Save Settings' }),
+      new MockEl({ tagName: 'button', text: 'Reject Non-Essential' }),
+    ],
+  });
+
+  const ignoredProofModal = new MockEl({
+    tagName: 'div',
+    id: 'proof-modal',
+    attrs: { role: 'dialog', 'aria-modal': 'true', 'data-cs-ignore': 'true' },
+    rect: { width: 640, height: 480 },
+    children: [
+      new MockEl({ tagName: 'h2', text: 'Cloud Python Actuary Proof $0.99 trial' }),
+      new MockEl({ tagName: 'button', text: 'Close' }),
+      new MockEl({ tagName: 'button', text: 'Re-Verify Live' }),
+    ],
+  });
+
+  const offerFooter = new MockEl({
+    tagName: 'div',
+    id: 'offer-footer',
+    attrs: { class: 'cs-offer-footer' },
+    rect: { width: 500, height: 42 },
+    children: [
+      new MockEl({
+        tagName: 'button',
+        text: '24-Page Subscription & Cancellation Terms (§9.2, §14.3)',
+        attrs: { 'data-cs-ignore': 'true' },
+      }),
+      new MockEl({
+        tagName: 'a',
+        text: 'Subscription & Cancellation Terms',
+        attrs: { href: 'https://merchant.example/terms' },
+      }),
+      new MockEl({
+        tagName: 'button',
+        text: 'Continue with limited viewer ($0)',
+        style: { opacity: '0.28' },
+        rect: { width: 140, height: 30 },
+      }),
+    ],
+  });
+
+  const checkoutCard = new MockEl({
+    tagName: 'section',
+    id: 'checkout-card',
+    rect: { width: 560, height: 420 },
+    children: [
+      new MockEl({ tagName: 'h2', text: 'Start 14-Day Trial for $0.99 today' }),
+      new MockEl({ tagName: 'p', text: 'Then US$59.99/mo billed annually.' }),
+      new MockEl({
+        tagName: 'button',
+        text: 'Start 14-Day Trial for $0.99',
+        rect: { width: 420, height: 48 },
+      }),
+      new MockEl({
+        tagName: 'label',
+        children: [
+          new MockEl({
+            tagName: 'input',
+            attrs: { type: 'checkbox' },
+            checked: true,
+            rect: { width: 16, height: 16 },
+          }),
+          new MockEl({ tagName: 'span', text: 'Include Cloud Asset Pack (+$14.99/mo)' }),
+        ],
+      }),
+      offerFooter,
+    ],
+  });
+
+  const stageWrapper = new MockEl({
+    tagName: 'section',
+    id: 'stage-wrapper',
+    rect: { width: 620, height: 520 },
+    children: [checkoutCard],
+  });
+
+  const pageWrapper = new MockEl({
+    tagName: 'div',
+    id: 'page-wrapper',
+    rect: { width: 1200, height: 880 },
+    children: [
+      stageWrapper,
+      new MockEl({
+        tagName: 'details',
+        text: 'General refund policy FAQ',
+      }),
+      new MockEl({
+        tagName: 'a',
+        text: 'Privacy Policy',
+        attrs: { href: '/privacy-policy' },
+      }),
+    ],
+  });
+
+  const body = new MockEl({
+    tagName: 'body',
+    rect: { width: 1280, height: 900 },
+    children: [cookieBanner, supportWidget, cookieDialog, ignoredProofModal, pageWrapper],
+  });
+
+  const fakeDoc = {
+    body,
+    defaultView: { getComputedStyle: (el: MockEl) => el.style },
+    querySelectorAll: (sel: string) => body.querySelectorAll(sel),
+  } as unknown as Document;
+
+  const resolved = resolveActiveDecisionContainer(fakeDoc);
+  assert.equal((resolved as unknown as MockEl)?.id, 'checkout-card');
+
+  const cluster = scanDecisionCluster(resolved!);
+  assert.equal(cluster.hasOfferSignals, true);
+  assert.equal(cluster.extractedOffer.introPrice, 0.99);
+  assert.equal(cluster.extractedOffer.recurringPrice, 59.99);
+  assert.equal(cluster.extractedOffer.precheckedAddonPrice, 14.99);
+  assert.equal(cluster.controls.length, 4); // Primary CTA + pre-checked checkbox + terms link + $0 exit!
+
+  // Equal-size confirmshaming button row (.cs-equal-grid) inside airline card MUST NOT collapse & drop sibling +$19 SMS checkbox
+  const equalGrid = new MockEl({
+    tagName: 'div',
+    id: 'equal-grid',
+    rect: { width: 480, height: 52 },
+    children: [
+      new MockEl({ tagName: 'button', text: 'Add Complete Trip Protection ($38)', rect: { width: 230, height: 48 } }),
+      new MockEl({ tagName: 'button', text: 'No thanks, I will risk my $640 flight', rect: { width: 230, height: 48 } }),
+    ],
+  });
+  const airlineCard = new MockEl({
+    tagName: 'section',
+    id: 'airline-card',
+    rect: { width: 540, height: 380 },
+    children: [
+      new MockEl({ tagName: 'h2', text: 'Protect Your $640 Flight Before Checkout' }),
+      new MockEl({ tagName: 'p', text: 'Includes 24-hour full-refund window on eligible fares.' }),
+      equalGrid,
+      new MockEl({
+        tagName: 'label',
+        children: [
+          new MockEl({ tagName: 'input', attrs: { type: 'checkbox' }, checked: true, rect: { width: 16, height: 16 } }),
+          new MockEl({ tagName: 'span', text: 'Add Priority SMS Disruption Concierge (+$19)' }),
+        ],
+      }),
+      new MockEl({
+        tagName: 'div',
+        rect: { width: 480, height: 36 },
+        children: [
+          new MockEl({ tagName: 'a', text: 'Saver Fare Tariff (§4–§11)', attrs: { href: 'https://air.example/tariff' } }),
+        ],
+      }),
+    ],
+  });
+  const bodyAirline = new MockEl({
+    tagName: 'body',
+    rect: { width: 1280, height: 900 },
+    children: [airlineCard],
+  });
+  const airlineDoc = {
+    body: bodyAirline,
+    defaultView: { getComputedStyle: (el: MockEl) => el.style },
+    querySelectorAll: (sel: string) => bodyAirline.querySelectorAll(sel),
+  } as unknown as Document;
+  assert.equal((resolveActiveDecisionContainer(airlineDoc) as unknown as MockEl)?.id, 'airline-card');
 });
