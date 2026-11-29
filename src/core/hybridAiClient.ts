@@ -499,7 +499,6 @@ export class ClearSightHybridClient {
                 hybridModel.initializeDeviceModel().catch(() => undefined),
                 new Promise<void>((resolve) => {
                   initTimer = setTimeout(resolve, 1200);
-                  (initTimer as { unref?: () => void }).unref?.();
                 }),
               ]);
             } finally {
