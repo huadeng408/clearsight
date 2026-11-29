@@ -2,7 +2,7 @@ import React, { useRef, useState } from 'react';
 import { ArrowRight, Check, Eye, FileText, Lock, RefreshCw, ShieldCheck, Upload, X } from 'lucide-react';
 import { SPECIMENS, specimenToClusterSnapshot, type SpecimenDefinition } from '../core/specimens.ts';
 import { webHybridClient } from '../core/firebaseWebRuntime.ts';
-import { extractOfferPricingFromCopy, scanDecisionCluster } from '../core/domClusterResolver.ts';
+import { scanDecisionCluster } from '../core/domClusterResolver.ts';
 import {
   createUnassumedOfferContext,
   inferAddonRecurrenceFromCopy,
@@ -120,7 +120,7 @@ export const WebAppWorkspace: React.FC = () => {
             rawTermsText: customAuditedUrl ? '' : activeTermsText,
             externalTermsUrl: customAuditedUrl,
             pdfBase64NoPrefix: null, // Already decompressed & scrubbed into activeTermsText
-            unassumedOffer: activeOffer.recurringPrice <= 0,
+            unassumedOffer: true,
             forceFreshCloud,
           });
           setActuaryReport(liveActuary);
@@ -200,7 +200,6 @@ export const WebAppWorkspace: React.FC = () => {
         scrubbedCombinedTerms = `${scrubbedCombinedTerms}\n${pdfAudit.scrubbedExtractedText}`.trim();
       }
 
-      let safeUrl: string | null = null;
       let resolvedRemotePdf = false;
       let resolvedExternalUrlLabel: string | null = null;
       if (isUrl) {
@@ -209,26 +208,18 @@ export const WebAppWorkspace: React.FC = () => {
         scrubbedCombinedTerms = fetchedUrl.scrubbedPlainText;
         resolvedRemotePdf = fetchedUrl.isPdf;
         resolvedExternalUrlLabel = trimmed;
-        safeUrl = null;
       }
 
-      // Extract explicit prices ONLY from user-supplied text/PDF; NEVER inherit demo specimen prices!
-      const hasLocalTermsBody = !safeUrl && Boolean(scrubbedCombinedTerms);
-      const parsedFromCustom = hasLocalTermsBody
-        ? extractOfferPricingFromCopy(scrubbedCombinedTerms)
-        : null;
-      const hasExplicitOffer = Boolean(parsedFromCustom && parsedFromCustom.recurringPrice > 0);
-      const customOffer: OfferPricingContext = hasExplicitOffer
-        ? parsedFromCustom!
-        : createUnassumedOfferContext();
+      // Custom Omni-Bar documents have no checkout DOM card; always pass unassumedOffer: true!
+      const customOffer: OfferPricingContext = createUnassumedOfferContext();
 
       if (modePref !== 'only_on_device') {
         const liveActuary = await webHybridClient.runCloudContractActuary({
           offer: customOffer,
-          rawTermsText: safeUrl ? '' : scrubbedCombinedTerms,
-          externalTermsUrl: safeUrl,
+          rawTermsText: scrubbedCombinedTerms,
+          externalTermsUrl: null,
           pdfBase64NoPrefix: null, // Decompressed & scrubbed locally above; 0 binary bytes sent!
-          unassumedOffer: !hasExplicitOffer,
+          unassumedOffer: true,
           forceFreshCloud: false,
         });
         setActuaryReport(liveActuary);
@@ -256,7 +247,7 @@ export const WebAppWorkspace: React.FC = () => {
         extractedOffer: {
           currencySymbol: customOffer.currencySymbol,
           advertisedClaimPrice: customOffer.introPrice,
-          advertisedWindowLabel: hasExplicitOffer ? `${customOffer.trialDuration}-Day Trial` : 'Custom Source',
+          advertisedWindowLabel: 'Custom Source',
           recurringPrice: customOffer.recurringPrice,
           billingPeriod: customOffer.billingPeriod,
           precheckedAddonPrice: customOffer.precheckedAddonPrice,

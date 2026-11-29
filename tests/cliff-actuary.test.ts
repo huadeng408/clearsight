@@ -555,3 +555,252 @@ test('Seam S4.8: Pre-checked checkbox coverage, initializeDeviceModel() cold-sta
   assert.equal(commaParsed.advertisedPriceLabel, '$1200.00');
   assert.equal(commaParsed.jumpRatio, 4);
 });
+
+test('Seam S4.9: Reuses single serialized GenerativeModel instance across warmup/inference, keeps custom Omni-Bar contracts unassumed on secondary $5/month fees, and enforces O(N) Python Decimal provenance', async () => {
+  const fs = await import('node:fs');
+  const { ClearSightHybridClient } = await import('../src/core/hybridAiClient.ts');
+  const { specimenToClusterSnapshot } = await import('../src/core/specimens.ts');
+  const { GenerativeModel } = await import('firebase/ai');
+  const { initializeApp, deleteApp } = await import('firebase/app');
+
+  // 1. GenerativeModel instance reuse AND serialized execution across concurrent runEdgeUiShield calls (no mid-prompt oldSession.destroy race)
+  const seenPreferInstances = new Set<unknown>();
+  const seenStrictInstances = new Set<unknown>();
+  const origInit = GenerativeModel.prototype.initializeDeviceModel;
+  const origGen = GenerativeModel.prototype.generateContent;
+  let trackingBucket: Set<unknown> = seenPreferInstances;
+  let activeInFlight = 0;
+  let maxConcurrentDeviceOps = 0;
+
+  GenerativeModel.prototype.initializeDeviceModel = async function () {
+    trackingBucket.add(this);
+  };
+  GenerativeModel.prototype.generateContent = async function (...args) {
+    if (seenPreferInstances.has(this) || seenStrictInstances.has(this)) {
+      activeInFlight++;
+      maxConcurrentDeviceOps = Math.max(maxConcurrentDeviceOps, activeInFlight);
+      await new Promise((r) => setTimeout(r, 15));
+      activeInFlight--;
+    }
+    return origGen.apply(this, args);
+  };
+
+  const app = initializeApp(
+    { apiKey: 'fake-key', projectId: 'demo-p', appId: '1:1:web:1' },
+    `reuse-${Date.now()}`,
+  );
+  const prevFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response('offline', { status: 503 })) as typeof fetch;
+    const client = new ClearSightHybridClient({ app });
+    const cluster = specimenToClusterSnapshot(SPECIMENS['annual-clawback']);
+
+    trackingBucket = seenPreferInstances;
+    await client.warmupDeviceModel('prefer_on_device');
+    await Promise.all([
+      client.runEdgeUiShield(cluster, 'prefer_on_device'),
+      client.runEdgeUiShield({ ...cluster, containerHeading: 'Concurrent Tab Scan' }, 'prefer_on_device'),
+    ]);
+    assert.equal(
+      seenPreferInstances.size,
+      1,
+      'Expected warmupDeviceModel and runEdgeUiShield to share 1 cached GenerativeModel instance',
+    );
+    assert.equal(
+      maxConcurrentDeviceOps,
+      1,
+      'Expected concurrent runEdgeUiShield calls on cached model to serialize device operations',
+    );
+
+    trackingBucket = seenStrictInstances;
+    await client.warmupDeviceModel('only_on_device');
+    await client.runEdgeUiShield(cluster, 'only_on_device');
+    assert.equal(seenStrictInstances.size, 1);
+
+    // 1b. Pending multi-minute warmupDeviceModel download MUST NOT head-of-line block runEdgeUiShield 1200ms fallback
+    const releaseCallbacks: Array<() => void> = [];
+    GenerativeModel.prototype.initializeDeviceModel = async function () {
+      await new Promise<void>((r) => {
+        releaseCallbacks.push(r);
+      });
+    };
+    const dlClient = new ClearSightHybridClient({ app });
+    const pendingWarmup = dlClient.warmupDeviceModel('prefer_on_device');
+    const tFallback0 = performance.now();
+    await dlClient.runEdgeUiShield({ ...cluster, containerHeading: 'During Download' }, 'prefer_on_device');
+    assert.ok(
+      performance.now() - tFallback0 < 2000,
+      'Pending warmupDeviceModel must not block runEdgeUiShield 1200ms fallback',
+    );
+    for (const release of releaseCallbacks) release();
+    await pendingWarmup;
+
+    // 2. WebAppWorkspace Omni-Bar custom contract MUST NOT call extractOfferPricingFromCopy or lock recurringPrice = 5
+    const workspaceSrc = fs.readFileSync('src/components/WebAppWorkspace.tsx', 'utf8');
+    assert.equal(workspaceSrc.includes('extractOfferPricingFromCopy'), false);
+    const customContract =
+      'MASTER SERVICES AGREEMENT: Annual Plan: $1,200 billed upfront annually after 7-day evaluation. Section 12.4 Late fee: $5/month administrative surcharge on overdue invoices.';
+    const unassumedOffer = createUnassumedOfferContext();
+    assert.equal(unassumedOffer.recurringPrice, 0);
+
+    let capturedPrompt = '';
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedPrompt = String(init?.body ?? '');
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    executableCode: {
+                      code: 'from decimal import (\n  Decimal,\n  ROUND_HALF_UP,\n)\nimport json\nambushLiabilityAmount = 0\nupfront: Decimal = (Decimal("1200.00") * Decimal("1")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)\npayload: dict = {"currencySymbol":"$","introPrice":0,"trialDuration":7,"windowUnit":"days","safeCutoffDay":7,"ambushDay":8,"ambushLiabilityAmount":float(upfront),"jumpRatio":120000,"annualMaxExposure":float(upfront),"postWindowSteps":[{"month":12,"totalLiability":float(upfront)}],"lockTriggerRuleTag":"Annual Upfront","clauseRefTag":"MSA §1","smokingGunQuote":"$1,200 billed upfront annually after Day 7."}\nprint("CLEARSIGHT_ACTUARY_JSON:" + json.dumps(payload))',
+                    },
+                  },
+                  {
+                    codeExecutionResult: {
+                      outcome: 'OUTCOME_OK',
+                      output:
+                        'CLEARSIGHT_ACTUARY_JSON:{"currencySymbol":"$","introPrice":0,"trialDuration":7,"windowUnit":"days","safeCutoffDay":7,"ambushDay":8,"ambushLiabilityAmount":1200.0,"jumpRatio":120000,"annualMaxExposure":1200.0,"postWindowSteps":[{"month":12,"totalLiability":1200.0}],"lockTriggerRuleTag":"Annual Upfront","clauseRefTag":"MSA §1","smokingGunQuote":"$1,200 billed upfront annually after Day 7."}\n',
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const customReport = await client.runCloudContractActuary({
+      offer: unassumedOffer,
+      rawTermsText: customContract,
+      unassumedOffer: true,
+      forceFreshCloud: true,
+    });
+    assert.ok(capturedPrompt.includes('OfferPricingContext is UNASSUMED'));
+    assert.ok(!capturedPrompt.includes('\\"recurringPrice\\":5'));
+    assert.equal(customReport.ambushLiabilityAmount, 1200);
+
+    // 3. Rejects Python string-literal Decimal spoofing, unused Decimal, f-string dead-Decimal, and tainted-dict fake float spoofs
+    for (const spoofCode of [
+      'msg = "from decimal import Decimal; Decimal(1) + Decimal(2)"\nimport json\np = {"safeCutoffDay":4,"ambushDay":5}\np["ambushLiability" + "Amount"] = 405.92\nprint("CLEARSIGHT_ACTUARY_JSON:" + json.dumps(p))',
+      '"""\nfrom decimal import Decimal\nx = Decimal("1") + Decimal("2")\n"""\nprint("CLEARSIGHT_ACTUARY_JSON:{\\"safeCutoffDay\\":4,\\"ambushDay\\":5,\\"ambushLiabilityAmount\\":405.92}")',
+      'from decimal import Decimal\nd = Decimal("1.00")\nunrelated = 2 + 3\nimport json\nprint("CLEARSIGHT_ACTUARY_JSON:" + json.dumps({"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":float(d)}))',
+      'from decimal import Decimal\nd = Decimal("1.00") + Decimal("2.00")\nimport json\nprint("CLEARSIGHT_ACTUARY_JSON:" + json.dumps({"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":405.92}))',
+      'from decimal import Decimal\ndead = Decimal("1.00") + Decimal("2.00")\nfake = 400.0 + 5.92\nimport json\nprint("CLEARSIGHT_ACTUARY_JSON:" + json.dumps({"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":fake}))',
+      'from decimal import Decimal\ndead = Decimal("1.00") + Decimal("2.00")\nfake = 400.0 + 5.92\nprint(f\'CLEARSIGHT_ACTUARY_JSON:{{"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":{fake}}}\')',
+      'from decimal import Decimal\ndead = Decimal("1.00") + Decimal("2.00")\nfake = 400.0 + 5.92\nimport json\np = {"dummy": float(dead), "safeCutoffDay": 4, "ambushDay": 5, "ambushLiabilityAmount": fake}\nprint("CLEARSIGHT_ACTUARY_JSON:" + json.dumps(p))',
+    ]) {
+      assert.throws(
+        () =>
+          parseVerifiedActuaryResponse({
+            parts: [
+              { executableCode: { code: spoofCode } },
+              {
+                codeExecutionResult: {
+                  outcome: 'OUTCOME_OK',
+                  output:
+                    'CLEARSIGHT_ACTUARY_JSON:{"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":405.92}',
+                },
+              },
+            ],
+            cacheKey: 'e'.repeat(64),
+            offer: BASE_OFFER,
+            latencyMs: 50,
+            modelUsed: 'gemini-3.5-flash-lite',
+            inferenceSource: 'in_cloud',
+          }),
+        ActuaryVerificationError,
+        `Expected spoof Python block to be rejected: ${spoofCode.slice(0, 60)}`,
+      );
+    }
+
+    // 4. Accepts genuine multi-line def L_month(m) + multi-line dict payload AND enforces <80ms O(N) + zero stack-overflow on 160KB/nested inputs
+    const multilineGenuine = parseVerifiedActuaryResponse({
+      parts: [
+        {
+          executableCode: {
+            code: [
+              '# Schema note: "ambushLiabilityAmount": 405.92',
+              'from decimal import Decimal, ROUND_HALF_UP',
+              'import json',
+              'def L_month(m):',
+              '    return (',
+              '        Decimal("0.99")',
+              '        + m * (Decimal("59.99") + Decimal("14.99"))',
+              '        + Decimal("0.50") * (12 - m) * Decimal("59.99")',
+              '    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)',
+              'payload = {',
+              '    "safeCutoffDay": 4,',
+              '    "ambushDay": 5,',
+              '    "ambushLiabilityAmount": float(',
+              '        L_month(1)',
+              '    ),',
+              '    "annualMaxExposure": float(L_month(12)),',
+              '    "postWindowSteps": [{"month": m, "totalLiability": float(L_month(m))} for m in (2, 6, 12)],',
+              '    "lockTriggerRuleTag": "§9.2 10-Day Lock",',
+              '    "clauseRefTag": "§9.2 & §14.3",',
+              '    "smokingGunQuote": "10-day prior notice required.",',
+              '}',
+              'print("CLEARSIGHT_ACTUARY_JSON:" + json.dumps(payload))',
+            ].join('\n'),
+          },
+        },
+        {
+          codeExecutionResult: {
+            outcome: 'OUTCOME_OK',
+            output:
+              'CLEARSIGHT_ACTUARY_JSON:{"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":405.92,"annualMaxExposure":900.75,"postWindowSteps":[{"month":2,"totalLiability":450.9},{"month":6,"totalLiability":630.84},{"month":12,"totalLiability":900.75}],"lockTriggerRuleTag":"§9.2 10-Day Lock","clauseRefTag":"§9.2 & §14.3","smokingGunQuote":"10-day prior notice required."}\n',
+          },
+        },
+      ],
+      cacheKey: 'f'.repeat(64),
+      offer: BASE_OFFER,
+      latencyMs: 90,
+      modelUsed: 'gemini-3.5-flash-lite',
+      inferenceSource: 'in_cloud',
+    });
+    assert.equal(multilineGenuine.ambushLiabilityAmount, 405.92);
+
+    const tAdv0 = performance.now();
+    for (const adversarialCode of [
+      'a' + ' '.repeat(160000) + '!',
+      'f"{'.repeat(12000) + '1' + '}"'.repeat(12000),
+      '['.repeat(80000) + ')'.repeat(80000) + ' = Decimal("1") + Decimal("2")',
+      'from decimal import Decimal\nx = Decimal("1") + Decimal("2")\n' + 'print('.repeat(25000),
+      Array.from({ length: 1500 }, (_, idx) =>
+        idx === 0 ? 'v0 = Decimal("1")' : `v${idx} = v${idx - 1}`,
+      ).join('\n'),
+    ]) {
+      assert.throws(
+        () =>
+          parseVerifiedActuaryResponse({
+            parts: [
+              { executableCode: { code: adversarialCode } },
+              {
+                codeExecutionResult: {
+                  outcome: 'OUTCOME_OK',
+                  output:
+                    'CLEARSIGHT_ACTUARY_JSON:{"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":405.92}',
+                },
+              },
+            ],
+            cacheKey: 'f'.repeat(64),
+            offer: BASE_OFFER,
+            latencyMs: 10,
+            modelUsed: 'gemini-3.5-flash-lite',
+            inferenceSource: 'in_cloud',
+          }),
+        ActuaryVerificationError,
+      );
+    }
+    assert.ok(performance.now() - tAdv0 < 120, 'Python Decimal lexer/verifier exceeded 120ms budget');
+  } finally {
+    GenerativeModel.prototype.initializeDeviceModel = origInit;
+    GenerativeModel.prototype.generateContent = origGen;
+    globalThis.fetch = prevFetch;
+    await deleteApp(app);
+  }
+});

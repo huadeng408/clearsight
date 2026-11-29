@@ -285,12 +285,389 @@ function requireFiniteNonNegative(val: unknown, fieldName: string): number {
   return num;
 }
 
+function stripPythonLexical(
+  pythonSource: string,
+  options: { stripStrings: boolean },
+): string {
+  const len = pythonSource.length;
+  const chunks: string[] = [];
+  const fStack: Array<{ q: string; isTriple: boolean; braceDepth: number }> = [];
+  let i = 0;
+
+  while (i < len) {
+    const ch = pythonSource[i];
+
+    // Inside an f-string interpolation `{ ... }`, check for matching closing `}`
+    const topF = fStack[fStack.length - 1];
+    if (topF) {
+      if (ch === '{') {
+        topF.braceDepth++;
+        chunks.push(ch);
+        i++;
+        continue;
+      }
+      if (ch === '}') {
+        topF.braceDepth--;
+        if (topF.braceDepth === 0) {
+          fStack.pop();
+          chunks.push(') + __STR__');
+          i++;
+          // Resume scanning the enclosing f-string literal right after `}`
+          const q = topF.q;
+          const isTriple = topF.isTriple;
+          const delimLen = isTriple ? 3 : 1;
+          while (i < len) {
+            if (pythonSource[i] === '\\') {
+              i += 2;
+              continue;
+            }
+            if (
+              isTriple
+                ? pythonSource[i] === q && pythonSource[i + 1] === q && pythonSource[i + 2] === q
+                : pythonSource[i] === q || pythonSource[i] === '\n'
+            ) {
+              if (!isTriple && pythonSource[i] === '\n') {
+                chunks.push('\n');
+                i++;
+              } else {
+                i += delimLen;
+              }
+              break;
+            }
+            if (pythonSource[i] === '{') {
+              if (pythonSource[i + 1] === '{') {
+                i += 2;
+                continue;
+              }
+              i++;
+              fStack.push({ q, isTriple, braceDepth: 1 });
+              chunks.push(' + (');
+              break;
+            }
+            if (pythonSource[i] === '\n') chunks.push('\n');
+            i++;
+          }
+          continue;
+        }
+      }
+    }
+
+    if (ch === '#') {
+      while (i < len && pythonSource[i] !== '\n') i++;
+      continue;
+    }
+
+    let prefixLen = 0;
+    let isFString = false;
+    const c0 = pythonSource.charCodeAt(i) | 0x20;
+    if (
+      (c0 === 0x72 || c0 === 0x62 || c0 === 0x75 || c0 === 0x66) &&
+      (i === 0 || !/[A-Za-z0-9_]/.test(pythonSource[i - 1]))
+    ) {
+      const two = pythonSource.slice(i, i + 2).toLowerCase();
+      if (
+        (two === 'rb' || two === 'br' || two === 'rf' || two === 'fr') &&
+        (pythonSource[i + 2] === '"' || pythonSource[i + 2] === "'")
+      ) {
+        prefixLen = 2;
+        isFString = two.includes('f');
+      } else if (pythonSource[i + 1] === '"' || pythonSource[i + 1] === "'") {
+        prefixLen = 1;
+        isFString = c0 === 0x66;
+      }
+    }
+
+    const quoteStart = i + prefixLen;
+    const q = pythonSource[quoteStart];
+    if (q === '"' || q === "'") {
+      const isTriple =
+        pythonSource[quoteStart + 1] === q && pythonSource[quoteStart + 2] === q;
+      const delimLen = isTriple ? 3 : 1;
+      const literalStart = i;
+      i = quoteStart + delimLen;
+      if (options.stripStrings) {
+        chunks.push('__STR__');
+      }
+
+      let enteredInterpolation = false;
+      while (i < len) {
+        if (pythonSource[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (
+          isTriple
+            ? pythonSource[i] === q && pythonSource[i + 1] === q && pythonSource[i + 2] === q
+            : pythonSource[i] === q || pythonSource[i] === '\n'
+        ) {
+          if (!isTriple && pythonSource[i] === '\n') {
+            if (options.stripStrings) chunks.push('\n');
+            i++;
+          } else {
+            i += delimLen;
+          }
+          break;
+        }
+        if (options.stripStrings && isFString && pythonSource[i] === '{') {
+          if (pythonSource[i + 1] === '{') {
+            i += 2;
+            continue;
+          }
+          i++;
+          fStack.push({ q, isTriple, braceDepth: 1 });
+          chunks.push(' + (');
+          enteredInterpolation = true;
+          break;
+        }
+        if (options.stripStrings && pythonSource[i] === '\n') {
+          chunks.push('\n');
+        }
+        i++;
+      }
+      if (!options.stripStrings && !enteredInterpolation) {
+        chunks.push(pythonSource.slice(literalStart, i));
+      }
+      continue;
+    }
+
+    chunks.push(ch);
+    i++;
+  }
+
+  return chunks.join('');
+}
+
+function splitLogicalPythonStatements(stripped: string): string[] {
+  const out: string[] = [];
+  const buf: string[] = [];
+  let depth = 0;
+  for (let i = 0; i < stripped.length; i++) {
+    const ch = stripped[i];
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+
+    if (depth === 0 && (ch === ';' || ch === '\n' || ch === '\r')) {
+      const joined = buf.join('');
+      if (joined.trim()) out.push(joined);
+      buf.length = 0;
+    } else {
+      buf.push(ch === '\r' || ch === '\n' ? ' ' : ch);
+    }
+  }
+  const tail = buf.join('');
+  if (tail.trim()) out.push(tail);
+  return out;
+}
+
+function findTopLevelAssignmentSplit(stmt: string): { lhs: string; rhs: string } | null {
+  let depth = 0;
+  for (let i = 0; i < stmt.length; i++) {
+    const ch = stmt[i];
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    else if (ch === '=' && depth === 0) {
+      const prev = i > 0 ? stmt[i - 1] : '';
+      const next = i + 1 < stmt.length ? stmt[i + 1] : '';
+      if (next === '=' || prev === '=' || prev === '!' || prev === '<' || prev === '>') {
+        continue;
+      }
+      const opStart =
+        prev === '+' || prev === '-' || prev === '*' || prev === '/' || prev === ':' ? i - 1 : i;
+      return { lhs: stmt.slice(0, opStart), rhs: stmt.slice(i + 1) };
+    }
+  }
+  return null;
+}
+
+function stripBracketSubscripts(lhs: string): string {
+  const out: string[] = [];
+  let depth = 0;
+  for (let i = 0; i < lhs.length; i++) {
+    const ch = lhs[i];
+    if (ch === '[') depth++;
+    else if (ch === ']') depth = Math.max(0, depth - 1);
+    else if (depth === 0) out.push(ch);
+  }
+  return out.join('');
+}
+
+function extractLastPrintCallArg(source: string): string | null {
+  const re = /\bprint\s*\(/g;
+  let lastStart = -1;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(source)) !== null) {
+    lastStart = m.index + m[0].length;
+  }
+  if (lastStart < 0) return null;
+  let i = lastStart;
+  let depth = 1;
+  while (i < source.length && depth > 0) {
+    const ch = source[i++];
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+  }
+  return depth === 0 ? source.slice(lastStart, i - 1) : '__UNBALANCED__';
+}
+
+function extractBalancedDictValue(source: string, startIdx: number): { value: string; endIdx: number } {
+  let i = startIdx;
+  let depth = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth === 0) break;
+      depth--;
+    } else if (depth === 0 && (ch === ',' || ch === '\n' || ch === '\r')) {
+      break;
+    }
+    i++;
+  }
+  return { value: source.slice(startIdx, i), endIdx: i };
+}
+
+const PYTHON_NON_USER_TOKENS = new Set([
+  '__STR__',
+  'print',
+  'json',
+  'dumps',
+  'float',
+  'str',
+  'int',
+  'round',
+  'dict',
+  'list',
+  'max',
+  'min',
+  'range',
+  'for',
+  'in',
+  'True',
+  'False',
+  'None',
+]);
+
+function extractPythonIds(expr: string): string[] {
+  return expr.match(/[A-Za-z_]\w*/g) ?? [];
+}
+
 function hasGenuineDecimalComputation(pythonSource: string): boolean {
-  const uncommented = pythonSource
-    .split(/\r?\n/)
-    .map((line) => line.replace(/#.*$/, ''))
-    .join('\n');
-  return /\bDecimal\s*\(/.test(uncommented) && /[+*\/-]/.test(uncommented);
+  const uncommented = stripPythonLexical(pythonSource, { stripStrings: false });
+  if (
+    /CLEARSIGHT_ACTUARY_JSON\s*:\s*\{[^\r\n]{0,400}?(?:\\"|['"])ambushLiabilityAmount(?:\\"|['"])\s*:\s*[1-9]/.test(
+      uncommented,
+    )
+  ) {
+    return false;
+  }
+
+  const stripped = stripPythonLexical(pythonSource, { stripStrings: true });
+  const hasDecimalImport =
+    /\bfrom\s+decimal\s+import\b[\s\S]{0,240}?\bDecimal\b/.test(stripped) ||
+    /\bimport\s+decimal\b/.test(stripped);
+  if (!hasDecimalImport || !/\bDecimal\s*\(/.test(stripped)) {
+    return false;
+  }
+
+  const decimalVars = new Set<string>();
+  const computedDecimalVars = new Set<string>();
+  const statements = splitLogicalPythonStatements(stripped).map((s) =>
+    s.replace(/__STR__\s*\+|\+\s*__STR__/g, ' '),
+  );
+
+  const refsSet = (expr: string, vars: Set<string>): boolean => {
+    if (vars.size === 0) return false;
+    for (const id of extractPythonIds(expr)) {
+      if (vars.has(id)) return true;
+    }
+    return false;
+  };
+  const hasDecimalArith = (expr: string): boolean =>
+    (/[+*/-]|\.quantize\s*\(/.test(expr)) &&
+    (/\bDecimal\s*\(/.test(expr) || refsSet(expr, decimalVars));
+
+  for (let pass = 0; pass < 4; pass++) {
+    let currentDefName: string | null = null;
+    for (const stmt of statements) {
+      const defMatch = stmt.match(/^\s*def\s+([A-Za-z_]\w*)\s*\(/);
+      if (defMatch) {
+        currentDefName = defMatch[1];
+        continue;
+      }
+      if (currentDefName && !/^\s+/.test(stmt)) {
+        currentDefName = null;
+      }
+      if (currentDefName && /^\s+return\b/.test(stmt)) {
+        const retExpr = stmt.replace(/^\s+return\b/, '');
+        if (/\bDecimal\s*\(/.test(retExpr) || refsSet(retExpr, decimalVars)) {
+          decimalVars.add(currentDefName);
+        }
+        if (hasDecimalArith(retExpr) || refsSet(retExpr, computedDecimalVars)) {
+          computedDecimalVars.add(currentDefName);
+        }
+      }
+
+      const split = findTopLevelAssignmentSplit(stmt);
+      if (!split) continue;
+      const rhsHasDecimal = /\bDecimal\s*\(/.test(split.rhs) || refsSet(split.rhs, decimalVars);
+      const rhsIsComputed =
+        hasDecimalArith(split.rhs) || refsSet(split.rhs, computedDecimalVars);
+      if (rhsHasDecimal || rhsIsComputed) {
+        const lhsNoAnnotation = stripBracketSubscripts(split.lhs.split(':')[0]);
+        for (const rawId of lhsNoAnnotation.split(',')) {
+          const id = rawId.trim();
+          if (/^[A-Za-z_]\w*$/.test(id)) {
+            if (rhsHasDecimal) decimalVars.add(id);
+            if (rhsIsComputed) computedDecimalVars.add(id);
+          }
+        }
+      }
+    }
+  }
+
+  let anyGenuineArith = computedDecimalVars.size > 0;
+  if (!anyGenuineArith) {
+    for (const stmt of statements) {
+      if (hasDecimalArith(stmt)) {
+        anyGenuineArith = true;
+        break;
+      }
+    }
+  }
+  if (!anyGenuineArith) return false;
+
+  // Verify explicit `"ambushLiabilityAmount": <expr>` dict entries derive from computed Decimal state
+  const ambushEntryRe = /['"]ambushLiabilityAmount['"]\s*:\s*/g;
+  let entryMatch: RegExpExecArray | null;
+  while ((entryMatch = ambushEntryRe.exec(uncommented)) !== null) {
+    const valStart = entryMatch.index + entryMatch[0].length;
+    const { value, endIdx } = extractBalancedDictValue(uncommented, valStart);
+    ambushEntryRe.lastIndex = Math.max(ambushEntryRe.lastIndex, endIdx);
+    const valExpr = stripPythonLexical(value, { stripStrings: true }).replace(
+      /__STR__\s*\+|\+\s*__STR__/g,
+      ' ',
+    );
+    if (!hasDecimalArith(valExpr) && !refsSet(valExpr, computedDecimalVars)) {
+      return false;
+    }
+  }
+
+  // Verify print(...) sink (when referencing user variables via json.dumps or f-strings) derives from computed Decimal state
+  const lastPrintRaw = extractLastPrintCallArg(stripped);
+  if (lastPrintRaw === '__UNBALANCED__') return false;
+  if (lastPrintRaw !== null) {
+    const lastPrint = lastPrintRaw.replace(/__STR__\s*\+|\+\s*__STR__/g, ' ');
+    const userTokens = extractPythonIds(lastPrint).filter((t) => !PYTHON_NON_USER_TOKENS.has(t));
+    if (
+      userTokens.length > 0 &&
+      !hasDecimalArith(lastPrint) &&
+      !userTokens.some((t) => computedDecimalVars.has(t))
+    ) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 /**

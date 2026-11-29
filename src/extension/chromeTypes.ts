@@ -25,6 +25,7 @@ export interface TermsFetchResponse {
   plainText: string;
   isPdf?: boolean;
   blockedByAirlock?: boolean;
+  redactedSpans?: string[];
 }
 
 export interface MinimalChromePort {

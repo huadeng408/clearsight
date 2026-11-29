@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../styles/design-system.css';
 import { extHybridClient } from './firebaseExtRuntime.ts';
-import { isPdfExternalUrl } from '../core/piiAirlockGuard.ts';
 import { formatSidePanelStatus } from '../core/telemetryLabels.ts';
 import type {
   CloudContractActuaryReport,
@@ -103,33 +102,32 @@ const SidePanelBootstrap: React.FC = () => {
       if (modeToUse === 'prefer_on_device' && scanResp.cluster.hasOfferSignals) {
         let termsPlain = scanResp.cluster.inlineTermsText ?? '';
         const discoveredUrl = scanResp.cluster.discoveredTermsUrl;
-        const isPdfHref = Boolean(discoveredUrl && isPdfExternalUrl(discoveredUrl));
-        let externalUrlForCloud: string | null = termsPlain || isPdfHref ? null : discoveredUrl;
+        let fetchedRedactedSpans: string[] = [];
         let blockedByAirlock = false;
 
-        if (!termsPlain && discoveredUrl && chromeApi.runtime?.sendMessage) {
-          const fetched = await chromeApi.runtime.sendMessage<TermsFetchResponse>({
-            type: 'CLEARSIGHT_FETCH_TERMS_URL',
-            url: discoveredUrl,
-          });
-          if (fetched?.blockedByAirlock || (isPdfHref && !fetched?.ok)) {
+        if (!termsPlain && discoveredUrl) {
+          if (!chromeApi.runtime?.sendMessage) {
             blockedByAirlock = true;
-            externalUrlForCloud = null;
-          } else if (fetched?.ok) {
-            termsPlain = fetched.plainText;
-            // Once cross-origin HTML or PDF terms are extracted locally, scrub & send plain text ONLY
-            // so cloud urlContext never reconnects directly to the unredacted source URL!
-            externalUrlForCloud = null;
           } else {
-            externalUrlForCloud = null;
+            const fetched = await chromeApi.runtime.sendMessage<TermsFetchResponse>({
+              type: 'CLEARSIGHT_FETCH_TERMS_URL',
+              url: discoveredUrl,
+            });
+            if (fetched?.blockedByAirlock || !fetched?.ok) {
+              blockedByAirlock = true;
+            } else {
+              termsPlain = fetched.plainText;
+              fetchedRedactedSpans = fetched.redactedSpans ?? [];
+            }
           }
         }
-        if (!blockedByAirlock && (termsPlain || externalUrlForCloud)) {
+        if (!blockedByAirlock && termsPlain) {
           try {
             const candidate = await extHybridClient.runCloudContractActuary({
               offer: scanResp.cluster.extractedOffer,
               rawTermsText: termsPlain,
-              externalTermsUrl: externalUrlForCloud,
+              externalTermsUrl: null,
+              additionalRedactedSpans: fetchedRedactedSpans,
               unassumedOffer: scanResp.cluster.extractedOffer.recurringPrice <= 0,
             });
             nextActuary = candidate.noContractFound ? null : candidate;
@@ -152,6 +150,7 @@ const SidePanelBootstrap: React.FC = () => {
   };
 
   useEffect(() => {
+    void extHybridClient.warmupDeviceModel(modePrefRef.current);
     void scanActiveBrowserTab(modePrefRef.current);
 
     const handleTabActivated = () => {

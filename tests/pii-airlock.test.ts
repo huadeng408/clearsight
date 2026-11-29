@@ -905,7 +905,9 @@ test('Seam S3.14: Blocks TJ -150/-400 kerning PII splits, blocks spaced PII in a
     const tHtml0 = performance.now();
     const rEntity = await fetchCrossOriginTerms('https://x.test/entity');
     assert.ok(performance.now() - tHtml0 < 250, 'HTML tag stripping exhibited quadratic ReDoS');
-    assert.ok(rEntity.plainText.includes('alex@studio.org'));
+    assert.ok(rEntity.plainText.includes('[EMAIL_REDACTED_ON_DEVICE]'));
+    assert.ok(!rEntity.plainText.includes('alex@studio.org'));
+    assert.ok(!rEntity.plainText.includes('&#64;'));
   } finally {
     globalThis.fetch = prevFetch;
   }
@@ -1084,6 +1086,186 @@ test('Seam S3.15: Scrubs cross-line Luhn cards/phones/IDs/keys, blocks TJ -300 n
     assert.equal(verifiedHtml.redactionCount, 1);
     assert.equal(verifiedHtml.urlRedactionCount, 1);
     assert.ok(!verifiedHtml.scrubbedPlainText.includes('alex@studio.org'));
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('Seam S3.16: Enforces MV3 fetchCrossOriginTerms MIME Fail-Closed, decodes UTF-16LE/BE & BOM charsets cleanly, and blocks NUL-byte / zero-width PII obfuscation', async () => {
+  const { fetchCrossOriginTerms } = await import('../src/extension/background.ts');
+  const { fetchAndScrubVerifiedExternalUrl, probeExtensionlessUrlForPdfAirlock } = await import(
+    '../src/core/piiAirlockGuard.ts'
+  );
+
+  const prevFetch = globalThis.fetch;
+  try {
+    const rawCreds = 'Section 9.2 Customer alex@studio.org SSN 123-45-6789 Card 4532015112830366';
+    const utf16LeNoBom = Buffer.from(rawCreds, 'utf16le');
+    const utf16LeWithBom = Buffer.concat([Buffer.from([0xff, 0xfe]), utf16LeNoBom]);
+    const utf16BeNoBom = Buffer.alloc(utf16LeNoBom.length);
+    for (let i = 0; i < utf16LeNoBom.length; i += 2) {
+      utf16BeNoBom[i] = utf16LeNoBom[i + 1];
+      utf16BeNoBom[i + 1] = utf16LeNoBom[i];
+    }
+    const utf16BeWithBom = Buffer.concat([Buffer.from([0xfe, 0xff]), utf16BeNoBom]);
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const u = String(input);
+      if (u.includes('empty-ct')) {
+        const r = new Response('Subscription Terms $59/mo', { status: 200 });
+        r.headers.delete('content-type');
+        return r;
+      }
+      if (u.includes('octet')) {
+        return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x41, 0x42]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream' },
+        });
+      }
+      if (u.includes('utf16le-bom')) {
+        return new Response(utf16LeWithBom, {
+          status: 200,
+          headers: { 'Content-Type': 'text/plain; charset=utf-16le' },
+        });
+      }
+      if (u.includes('utf16le-nobom')) {
+        return new Response(utf16LeNoBom, {
+          status: 200,
+          headers: { 'Content-Type': 'text/plain; charset=utf-16le' },
+        });
+      }
+      if (u.includes('utf16be-bom-bare')) {
+        return new Response(utf16BeWithBom, {
+          status: 200,
+          headers: { 'Content-Type': 'text/plain' },
+        });
+      }
+      if (u.includes('spoofed-utf8-with-nul')) {
+        return new Response(utf16LeNoBom, {
+          status: 200,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        });
+      }
+      if (u.includes('utf32-bom')) {
+        return new Response(new Uint8Array([0xff, 0xfe, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00]), {
+          status: 200,
+          headers: { 'Content-Type': 'text/plain' },
+        });
+      }
+      if (u.includes('bomless-utf16')) {
+        return new Response(utf16LeNoBom, {
+          status: 200,
+          headers: { 'Content-Type': 'text/plain; charset=utf-16' },
+        });
+      }
+      if (u.includes('byteswapped-utf16')) {
+        return new Response(utf16BeNoBom, {
+          status: 200,
+          headers: { 'Content-Type': 'text/plain; charset=utf-16le' },
+        });
+      }
+      if (u.includes('bom-unsupported-charset')) {
+        return new Response(utf16LeWithBom, {
+          status: 200,
+          headers: { 'Content-Type': 'text/plain; charset=hz-gb-2312' },
+        });
+      }
+      if (u.includes('meta-win1252')) {
+        const win1252Html = Buffer.concat([
+          Buffer.from('<html><head><meta charset="windows-1252"></head><body>Clause ', 'ascii'),
+          Buffer.from([0xa7]), // '§' in Windows-1252 (invalid standalone UTF-8 byte)
+          Buffer.from('9.2 contact alex&#173;@studio.org</body></html>', 'ascii'),
+        ]);
+        return new Response(win1252Html, {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      }
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    // 1. MV3 fetchCrossOriginTerms MUST Fail-Closed on empty Content-Type & application/octet-stream
+    const mv3EmptyCt = await fetchCrossOriginTerms('https://vendor.example/empty-ct');
+    assert.equal(mv3EmptyCt.ok, false);
+    assert.equal(mv3EmptyCt.blockedByAirlock, true);
+
+    const mv3Octet = await fetchCrossOriginTerms('https://vendor.example/octet');
+    assert.equal(mv3Octet.ok, false);
+    assert.equal(mv3Octet.blockedByAirlock, true);
+
+    // 2. UTF-16LE (with & without BOM) and UTF-16BE BOM MUST decode cleanly & scrub 100% of PII on Web & MV3
+    for (const slug of ['utf16le-bom', 'utf16le-nobom', 'utf16be-bom-bare']) {
+      const webRes = await fetchAndScrubVerifiedExternalUrl(`https://vendor.example/${slug}`);
+      assert.equal(webRes.redactionCount, 3, `Expected 3 redactions on ${slug}`);
+      assert.equal(webRes.scrubbedPlainText.includes('\x00'), false);
+      assert.equal(webRes.scrubbedPlainText.includes('alex@studio.org'), false);
+      assert.equal(webRes.scrubbedPlainText.includes('123-45-6789'), false);
+      assert.equal(webRes.scrubbedPlainText.includes('4532015112830366'), false);
+
+      const mv3Res = await fetchCrossOriginTerms(`https://vendor.example/${slug}`);
+      assert.equal(mv3Res.ok, true);
+      assert.equal(mv3Res.plainText.includes('\x00'), false);
+      assert.equal(mv3Res.plainText.includes('[EMAIL_REDACTED_ON_DEVICE]'), true);
+      assert.equal(mv3Res.plainText.includes('alex@studio.org'), false);
+      assert.equal(mv3Res.plainText.includes('4532015112830366'), false);
+    }
+
+    // 3. Mislabeled UTF-8 containing raw NUL bytes or UTF-32 BOM MUST Fail-Closed
+    await assert.rejects(
+      () => fetchAndScrubVerifiedExternalUrl('https://vendor.example/spoofed-utf8-with-nul'),
+      PdfAirlockExtractionError,
+    );
+    await assert.rejects(
+      () => probeExtensionlessUrlForPdfAirlock('https://vendor.example/spoofed-utf8-with-nul'),
+      PdfAirlockExtractionError,
+    );
+    await assert.rejects(
+      () => fetchAndScrubVerifiedExternalUrl('https://vendor.example/utf32-bom'),
+      PdfAirlockExtractionError,
+    );
+    const mv3Spoofed = await fetchCrossOriginTerms('https://vendor.example/spoofed-utf8-with-nul');
+    assert.equal(mv3Spoofed.ok, false);
+    assert.equal(mv3Spoofed.blockedByAirlock, true);
+
+    for (const badSlug of ['bomless-utf16', 'byteswapped-utf16', 'bom-unsupported-charset']) {
+      await assert.rejects(
+        () => fetchAndScrubVerifiedExternalUrl(`https://vendor.example/${badSlug}`),
+        PdfAirlockExtractionError,
+        `Expected ${badSlug} to Fail-Closed`,
+      );
+    }
+
+    // 3b. HTML <meta charset="windows-1252"> with 0xA7 ('§') and &#173; soft-hyphen obfuscated email
+    const win1252Res = await fetchAndScrubVerifiedExternalUrl('https://vendor.example/meta-win1252');
+    assert.equal(win1252Res.redactionCount, 1);
+    assert.ok(win1252Res.scrubbedPlainText.includes('§9.2'));
+    assert.ok(!win1252Res.scrubbedPlainText.includes('alex'));
+
+    // 4. Defense-in-depth: NUL-byte, zero-width-space, soft-hyphen (\u00AD), and + URL composition
+    const { sanitizeExternalUrlForAirlock } = await import('../src/core/piiAirlockGuard.ts');
+    assert.throws(() => assertZeroPiiEgress('a\x00l\x00e\x00x@studio.org'), PiiAirlockEgressError);
+    assert.throws(
+      () => assertZeroPiiEgress('Card 4532\u200B0151\u200B1283\u200B0366'),
+      PiiAirlockEgressError,
+    );
+    assert.throws(
+      () => assertZeroPiiEgress('card=4532+%E2%80%8B0151+1283+0366'),
+      PiiAirlockEgressError,
+    );
+    assert.throws(
+      () => assertZeroPiiEgress('card=4532+%C2%AD0151+1283+0366'),
+      PiiAirlockEgressError,
+    );
+    const softUrlScrub = sanitizeExternalUrlForAirlock(
+      'https://x.test/?card=4532+%C2%AD0151+1283+0366',
+    );
+    assert.equal(softUrlScrub.redactionCount, 1);
+    assert.ok(!softUrlScrub.sanitizedText.includes('4532'));
+    const zwScrub = scrubPersonalIdentifiers(
+      'Email a\x00l\u200Bex@studio.org Card 4532\u00AD0151\u00AD1283\u00AD0366',
+    );
+    assert.equal(zwScrub.redactionCount, 2);
+    assert.doesNotThrow(() => assertZeroPiiEgress(zwScrub.sanitizedText, zwScrub.redactedSpans));
   } finally {
     globalThis.fetch = prevFetch;
   }

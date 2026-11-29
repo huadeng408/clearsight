@@ -35,13 +35,15 @@ Operates directly on live external websites with **zero page gray-wash**:
 
 ## Key Engineering & Security Guarantees
 
-- **Fail-Closed `/FlateDecode` PDF & Text PII Airlock (`src/core/piiAirlockGuard.ts`)**: Decompresses zlib/deflate PDF content streams locally via `fflate`, reconstructs kerning-split `TJ` arrays prior to literal scanning, redacts emails, Luhn payment cards, SSNs, phones, and keys on-device, rejects `/Encrypt` or zero-text scanned PDFs Fail-Closed, and forbids all binary/HTML `inlineData` uploads.
-- **Official `@firebase/ai@3.1.0` Hybrid Inference & App Check (`src/core/hybridAiClient.ts`)**: Direct `InferenceMode.PREFER_ON_DEVICE` and `InferenceMode.ONLY_ON_DEVICE` routing with CoT-first JSON Schema (`ifChosenConsequence` → `ifSkippedConsequence` → `category`), Web `ReCaptchaEnterpriseProvider` App Check, and MV3 `CustomProvider` App Check (`firebase/auth/web-extension` bundle verified with `0` remote script URLs).
+- **Fail-Closed `/FlateDecode` PDF, HTML & External URL PII Airlock (`src/core/piiAirlockGuard.ts` & `src/extension/background.ts`)**: Shares a single unified Fail-Closed airlock across Web and MV3—rejecting missing/binary `Content-Type` headers and NUL-byte streams, decoding UTF-8/UTF-16LE/UTF-16BE BOM and `charset` streams safely, decompressing zlib/deflate & ASCII85 PDF streams locally via `fflate`, reconstructing kerning-split `TJ`/`Td` arrays, redacting emails, Luhn payment cards, SSNs, GB IDs, phones, and keys on-device, and forbidding all binary `inlineData` or unverified `urlContext` egress.
+- **Official `@firebase/ai@3.1.0` Hybrid Inference & App Check (`src/core/hybridAiClient.ts`)**: Reuses cached `GenerativeModel` instances across `initializeDeviceModel()` warmup and `InferenceMode.PREFER_ON_DEVICE` / `ONLY_ON_DEVICE` calls (preserving `downloadPromise` deduplication and `oldSession` VRAM residency), pairs CoT-first JSON Schema (`ifChosenConsequence` → `ifSkippedConsequence` → `category`) with Python `Decimal` AST/lexical verification, and isolates Web `ReCaptchaEnterpriseProvider` from MV3 `CustomProvider` App Check (`0` remote script URLs).
 - **Poisoning-Resistant Two-Tier Firestore Cache (`firestore.rules` & `src/core/firestoreActuaryRepo.ts`)**: Combines an Admin-curated read-only public registry (`public_terms_audits/{compositeHash}`, `allow write: if false`) with strict UID-isolated per-user vaults (`users/{uid}/terms_audits/{compositeHash}`, `request.auth.uid == uid`), preventing anonymous First-Write Cache Poisoning.
 
 ---
 
 ## Quick Start & Verification
+
+Requires **Node.js `>=18.20.0`** (verified on Node 18/20/22 LTS and Node 24 via `tsx`).
 
 ```bash
 # 1. Install locked dependencies
@@ -52,7 +54,7 @@ npm ci
 #    site and GitHub Release `clearsight-mv3-extension.zip` ship pre-bound to the production Firebase project):
 cp .env.example .env.local
 
-# 3. Run secret/hygiene guard, strict TypeScript check, 30 unit tests, Web build & MV3 Extension package
+# 3. Run secret/hygiene guard, strict TypeScript check, 32 unit tests, Web build & MV3 Extension package
 npm run ci
 ```
 

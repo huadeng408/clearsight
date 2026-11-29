@@ -260,9 +260,11 @@ function scanNumericClusterForCredentials(cluster: string): NumericSpanHit[] {
   return hits;
 }
 
+const INVISIBLE_OBFUSCATION_RE = /[\x00\u00AD\u200B-\u200D\u2060\uFEFF]/g;
+
 export function scrubPersonalIdentifiers(rawText: string): ScrubbedTextResult {
   const redactedSpans: string[] = [];
-  let text = rawText;
+  let text = rawText.replace(INVISIBLE_OBFUSCATION_RE, '');
 
   const replaceAndRecord = (
     re: RegExp,
@@ -507,6 +509,10 @@ export async function fetchAndScrubRemotePdfAirlock(
     );
   }
   const pdfAudit = inspectAndScrubPdfPayload(uint8ToBase64(rawBytes));
+  assertZeroPiiEgress(pdfAudit.scrubbedExtractedText, [
+    ...urlScrub.redactedSpans,
+    ...pdfAudit.redactedSpans,
+  ]);
   return {
     ...pdfAudit,
     urlRedactedSpans: urlScrub.redactedSpans,
@@ -522,6 +528,7 @@ function stripHtmlToPlainText(rawHtml: string): string {
     .replace(/<svg\b[^<>]*>[\s\S]*?(?:<\/svg\s*>|$)/gi, ' ')
     .replace(/<noscript\b[^<>]*>[\s\S]*?(?:<\/noscript\s*>|$)/gi, ' ')
     .replace(/<[^<>]+>/g, ' ')
+    .replace(/&#(?:x0+|0+);/gi, '')
     .replace(/&#x([0-9a-f]{1,6});/gi, (m, hex: string) => {
       const cp = parseInt(hex, 16);
       return cp >= 0x20 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
@@ -542,33 +549,179 @@ function stripHtmlToPlainText(rawHtml: string): string {
     .slice(0, 160000);
 }
 
-export interface VerifiedExternalUrlResult {
-  scrubbedPlainText: string;
-  redactedSpans: string[];
-  redactionCount: number;
-  urlRedactedSpans: string[];
-  urlRedactionCount: number;
-  isPdf: boolean;
+const ALLOWED_SINGLE_OR_CJK_CHARSETS = new Set([
+  'us-ascii',
+  'ascii',
+  'iso-8859-1',
+  'latin1',
+  'windows-1252',
+  'gbk',
+  'gb18030',
+  'big5',
+  'shift_jis',
+  'euc-jp',
+  'euc-kr',
+]);
+
+function normalizeAllowedCharset(rawCharset: string): string {
+  const clean = rawCharset.trim().toLowerCase();
+  if (!clean || clean === 'utf-8' || clean === 'utf8') return 'utf-8';
+  if (clean === 'utf-16le' || clean === 'utf-16be' || clean === 'utf-16') return clean;
+  if (ALLOWED_SINGLE_OR_CJK_CHARSETS.has(clean)) {
+    return clean === 'ascii' || clean === 'us-ascii' || clean === 'latin1' || clean === 'iso-8859-1'
+      ? 'windows-1252'
+      : clean;
+  }
+  throw new PdfAirlockExtractionError(
+    `Airlock blocked egress: unsupported external text charset "${clean}" (Fail-Closed).`,
+  );
 }
 
-/**
- * Fetches an external URL once and enforces strict local Fail-Closed MIME & PII scrubbing
- * so neither raw PDFs nor unredacted HTML pages ever reconnect via cloud `urlContext`.
- */
-export async function fetchAndScrubVerifiedExternalUrl(
-  rawUrl: string,
-): Promise<VerifiedExternalUrlResult> {
+function hasByteSwappedAsciiRun(decoded: string): boolean {
+  let run = 0;
+  for (let i = 0; i < decoded.length; i++) {
+    const cu = decoded.charCodeAt(i);
+    if ((cu & 0xff) === 0 && cu >>> 8 >= 0x20 && cu >>> 8 <= 0x7e) {
+      run++;
+      if (run >= 6) return true;
+    } else {
+      run = 0;
+    }
+  }
+  return false;
+}
+
+function decodeVerifiedExternalTextBytes(rawBytes: Uint8Array, contentType: string): string {
+  if (
+    rawBytes.byteLength >= 4 &&
+    ((rawBytes[0] === 0xff && rawBytes[1] === 0xfe && rawBytes[2] === 0x00 && rawBytes[3] === 0x00) ||
+      (rawBytes[0] === 0x00 && rawBytes[1] === 0x00 && rawBytes[2] === 0xfe && rawBytes[3] === 0xff))
+  ) {
+    throw new PdfAirlockExtractionError(
+      'Airlock blocked egress: unsupported UTF-32 external text encoding (Fail-Closed).',
+    );
+  }
+
+  const charsetMatch = contentType.match(/;\s*charset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s;]+))/i);
+  const rawHttpCharset = (charsetMatch?.[1] ?? charsetMatch?.[2] ?? charsetMatch?.[3] ?? '')
+    .trim()
+    .toLowerCase();
+  // Validate HTTP charset header upfront so BOM never silently masks an unsupported charset
+  const declaredCharset = rawHttpCharset ? normalizeAllowedCharset(rawHttpCharset) : '';
+
+  let bodySlice = rawBytes;
+  let encodingLabel = '';
+
+  if (rawBytes.byteLength >= 2 && rawBytes[0] === 0xff && rawBytes[1] === 0xfe) {
+    if (declaredCharset && declaredCharset !== 'utf-16le' && declaredCharset !== 'utf-16') {
+      throw new PdfAirlockExtractionError(
+        `Airlock blocked egress: UTF-16LE BOM conflicts with declared charset "${rawHttpCharset}" (Fail-Closed).`,
+      );
+    }
+    bodySlice = rawBytes.subarray(2);
+    if (bodySlice.byteLength % 2 !== 0) {
+      throw new PdfAirlockExtractionError(
+        'Airlock blocked egress: truncated UTF-16LE external byte stream (Fail-Closed).',
+      );
+    }
+    encodingLabel = 'utf-16le';
+  } else if (rawBytes.byteLength >= 2 && rawBytes[0] === 0xfe && rawBytes[1] === 0xff) {
+    if (declaredCharset && declaredCharset !== 'utf-16be' && declaredCharset !== 'utf-16') {
+      throw new PdfAirlockExtractionError(
+        `Airlock blocked egress: UTF-16BE BOM conflicts with declared charset "${rawHttpCharset}" (Fail-Closed).`,
+      );
+    }
+    bodySlice = rawBytes.subarray(2);
+    if (bodySlice.byteLength % 2 !== 0) {
+      throw new PdfAirlockExtractionError(
+        'Airlock blocked egress: truncated UTF-16BE external byte stream (Fail-Closed).',
+      );
+    }
+    encodingLabel = 'utf-16be';
+  } else if (
+    rawBytes.byteLength >= 3 &&
+    rawBytes[0] === 0xef &&
+    rawBytes[1] === 0xbb &&
+    rawBytes[2] === 0xbf
+  ) {
+    if (
+      declaredCharset === 'utf-16le' ||
+      declaredCharset === 'utf-16be' ||
+      declaredCharset === 'utf-16'
+    ) {
+      throw new PdfAirlockExtractionError(
+        `Airlock blocked egress: UTF-8 BOM conflicts with declared charset "${rawHttpCharset}" (Fail-Closed).`,
+      );
+    }
+    bodySlice = rawBytes.subarray(3);
+    encodingLabel = 'utf-8';
+  } else {
+    let effectiveCharset = declaredCharset;
+    if (!effectiveCharset && /^(?:text\/html|application\/xhtml\+xml)\b/i.test(contentType)) {
+      const headAscii = uint8ToLatin1(rawBytes.subarray(0, Math.min(rawBytes.length, 2048)));
+      const metaMatch = headAscii.match(
+        /<meta\b[^<>]{0,240}?\bcharset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"';/>]+))/i,
+      );
+      const rawMetaCharset = metaMatch?.[1] ?? metaMatch?.[2] ?? metaMatch?.[3] ?? '';
+      if (rawMetaCharset) {
+        effectiveCharset = normalizeAllowedCharset(rawMetaCharset);
+      }
+    }
+    if (!effectiveCharset) {
+      effectiveCharset = 'utf-8';
+    }
+    if (effectiveCharset === 'utf-16') {
+      throw new PdfAirlockExtractionError(
+        'Airlock blocked egress: ambiguous BOM-less charset=utf-16 external stream (Fail-Closed).',
+      );
+    }
+    if (effectiveCharset === 'utf-16le' || effectiveCharset === 'utf-16be') {
+      if (bodySlice.byteLength % 2 !== 0) {
+        throw new PdfAirlockExtractionError(
+          `Airlock blocked egress: odd byte length for ${effectiveCharset} stream (Fail-Closed).`,
+        );
+      }
+    }
+    encodingLabel = effectiveCharset;
+  }
+
+  let decoded: string;
+  try {
+    const decoder = new TextDecoder(encodingLabel, { fatal: true });
+    if (decoder.encoding === 'replacement') {
+      throw new Error('replacement encoding');
+    }
+    decoded = decoder.decode(bodySlice);
+  } catch {
+    throw new PdfAirlockExtractionError(
+      `Airlock blocked egress: invalid ${encodingLabel} byte sequence in external document (Fail-Closed).`,
+    );
+  }
+
+  if (decoded.includes('\x00')) {
+    throw new PdfAirlockExtractionError(
+      'Airlock blocked egress: external text contains binary NUL bytes or mislabeled encoding (Fail-Closed).',
+    );
+  }
+  if (
+    (encodingLabel === 'utf-16le' || encodingLabel === 'utf-16be') &&
+    hasByteSwappedAsciiRun(decoded)
+  ) {
+    throw new PdfAirlockExtractionError(
+      `Airlock blocked egress: byte-swapped UTF-16 endianness mismatch under ${encodingLabel} (Fail-Closed).`,
+    );
+  }
+  return decoded;
+}
+
+async function fetchVerifiedExternalBody(rawUrl: string): Promise<
+  | { kind: 'pdf'; pdfAudit: PdfAirlockInspectionResult; urlScrub: ScrubbedTextResult }
+  | { kind: 'text'; decodedText: string; urlScrub: ScrubbedTextResult }
+> {
   const urlScrub = sanitizeExternalUrlForAirlock(rawUrl);
   if (urlScrub.isPdfUrl) {
-    const pdfRes = await fetchAndScrubRemotePdfAirlock(rawUrl);
-    return {
-      scrubbedPlainText: pdfRes.scrubbedExtractedText,
-      redactedSpans: pdfRes.redactedSpans,
-      redactionCount: pdfRes.redactionCount,
-      urlRedactedSpans: pdfRes.urlRedactedSpans,
-      urlRedactionCount: pdfRes.urlRedactionCount,
-      isPdf: true,
-    };
+    const pdfAudit = await fetchAndScrubRemotePdfAirlock(rawUrl);
+    return { kind: 'pdf', pdfAudit, urlScrub };
   }
 
   let res: Response;
@@ -595,14 +748,11 @@ export async function fetchAndScrubVerifiedExternalUrl(
       );
     }
     const pdfAudit = inspectAndScrubPdfPayload(uint8ToBase64(rawBytes));
-    return {
-      scrubbedPlainText: pdfAudit.scrubbedExtractedText,
-      redactedSpans: pdfAudit.redactedSpans,
-      redactionCount: pdfAudit.redactionCount,
-      urlRedactedSpans: urlScrub.redactedSpans,
-      urlRedactionCount: urlScrub.redactionCount,
-      isPdf: true,
-    };
+    assertZeroPiiEgress(pdfAudit.scrubbedExtractedText, [
+      ...urlScrub.redactedSpans,
+      ...pdfAudit.redactedSpans,
+    ]);
+    return { kind: 'pdf', pdfAudit, urlScrub };
   }
 
   if (!contentType || !/^(?:text\/|application\/(?:xhtml\+xml|xml|json)\b)/i.test(contentType)) {
@@ -616,15 +766,50 @@ export async function fetchAndScrubVerifiedExternalUrl(
     );
   }
 
-  const plain = stripHtmlToPlainText(new TextDecoder('utf-8').decode(rawBytes));
+  const decodedText = decodeVerifiedExternalTextBytes(rawBytes, contentType);
+  return { kind: 'text', decodedText, urlScrub };
+}
+
+export interface VerifiedExternalUrlResult {
+  scrubbedPlainText: string;
+  redactedSpans: string[];
+  redactionCount: number;
+  urlRedactedSpans: string[];
+  urlRedactionCount: number;
+  isPdf: boolean;
+}
+
+/**
+ * Fetches an external URL once and enforces strict local Fail-Closed MIME & PII scrubbing
+ * so neither raw PDFs nor unredacted HTML pages ever reconnect via cloud `urlContext`.
+ */
+export async function fetchAndScrubVerifiedExternalUrl(
+  rawUrl: string,
+): Promise<VerifiedExternalUrlResult> {
+  const fetched = await fetchVerifiedExternalBody(rawUrl);
+  if (fetched.kind === 'pdf') {
+    return {
+      scrubbedPlainText: fetched.pdfAudit.scrubbedExtractedText,
+      redactedSpans: fetched.pdfAudit.redactedSpans,
+      redactionCount: fetched.pdfAudit.redactionCount,
+      urlRedactedSpans: fetched.urlScrub.redactedSpans,
+      urlRedactionCount: fetched.urlScrub.redactionCount,
+      isPdf: true,
+    };
+  }
+
+  const plain = stripHtmlToPlainText(fetched.decodedText);
   const scrubbed = scrubPersonalIdentifiers(plain);
-  assertZeroPiiEgress(scrubbed.sanitizedText, [...urlScrub.redactedSpans, ...scrubbed.redactedSpans]);
+  assertZeroPiiEgress(scrubbed.sanitizedText, [
+    ...fetched.urlScrub.redactedSpans,
+    ...scrubbed.redactedSpans,
+  ]);
   return {
     scrubbedPlainText: scrubbed.sanitizedText,
     redactedSpans: scrubbed.redactedSpans,
     redactionCount: scrubbed.redactionCount,
-    urlRedactedSpans: urlScrub.redactedSpans,
-    urlRedactionCount: urlScrub.redactionCount,
+    urlRedactedSpans: fetched.urlScrub.redactedSpans,
+    urlRedactionCount: fetched.urlScrub.redactionCount,
     isPdf: false,
   };
 }
@@ -638,37 +823,8 @@ export async function fetchAndScrubVerifiedExternalUrl(
 export async function probeExtensionlessUrlForPdfAirlock(
   rawUrl: string,
 ): Promise<PdfAirlockInspectionResult | null> {
-  sanitizeExternalUrlForAirlock(rawUrl);
-  let res: Response;
-  try {
-    res = await fetch(rawUrl.trim(), { credentials: 'omit' });
-  } catch {
-    throw new PdfAirlockExtractionError(
-      'Airlock blocked egress: cross-origin URL cannot be verified locally due to CORS (cannot rule out unredacted PDF). Download and attach the PDF or paste the contract text directly.',
-    );
-  }
-  if (!res.ok) {
-    throw new PdfAirlockExtractionError(
-      `Airlock blocked egress: external URL returned HTTP ${res.status} and MIME could not be verified locally (Fail-Closed).`,
-    );
-  }
-  const contentType = (res.headers?.get('content-type') ?? '').trim();
-  const rawBytes = new Uint8Array(await res.arrayBuffer());
-  const headLatin = uint8ToLatin1(rawBytes.subarray(0, Math.min(rawBytes.length, 4096)));
-  if (/application\/pdf/i.test(contentType) || headLatin.includes('%PDF-')) {
-    if (rawBytes.byteLength > 8 * 1024 * 1024) {
-      throw new PdfAirlockExtractionError(
-        'PDF Airlock blocked egress: external PDF response exceeds 8 MB local inspection limit (Fail-Closed).',
-      );
-    }
-    return inspectAndScrubPdfPayload(uint8ToBase64(rawBytes));
-  }
-  if (!contentType || !/^(?:text\/|application\/(?:xhtml\+xml|xml|json)\b)/i.test(contentType)) {
-    throw new PdfAirlockExtractionError(
-      `Airlock blocked egress: missing or non-text external MIME "${contentType ? contentType.split(';')[0].trim() : 'unknown'}" (Fail-Closed).`,
-    );
-  }
-  return null;
+  const fetched = await fetchVerifiedExternalBody(rawUrl);
+  return fetched.kind === 'pdf' ? fetched.pdfAudit : null;
 }
 
 function decodeAsciiHexBytes(src: Uint8Array): Uint8Array {
@@ -2140,14 +2296,26 @@ export function inspectAndScrubPdfPayload(pdfBase64NoPrefix: string): PdfAirlock
 
 export function assertZeroPiiEgress(outboundPayloadText: string, knownPrivateSpans: string[] = []): void {
   const leaked: string[] = [];
+  if (outboundPayloadText.includes('\x00')) {
+    leaked.push('NUL_BYTE_OBFUSCATION');
+  }
   const decodedPercent = percentDecodeMultiPass(outboundPayloadText);
   const decodedPlus = decodedPercent.replace(/\+/g, ' ');
-  const variants = Array.from(new Set([outboundPayloadText, decodedPercent, decodedPlus]));
+  const strippedPercent = decodedPercent.replace(INVISIBLE_OBFUSCATION_RE, '');
+  const strippedPlus = decodedPlus.replace(INVISIBLE_OBFUSCATION_RE, '');
+  const variants = Array.from(
+    new Set([outboundPayloadText, decodedPercent, decodedPlus, strippedPercent, strippedPlus]),
+  );
 
   for (const variant of variants) {
     const normalizedOut = variant.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ');
     for (const span of knownPrivateSpans) {
-      const clean = span.trim().normalize('NFKC').toLowerCase().replace(/\s+/g, ' ');
+      const clean = span
+        .replace(INVISIBLE_OBFUSCATION_RE, '')
+        .trim()
+        .normalize('NFKC')
+        .toLowerCase()
+        .replace(/\s+/g, ' ');
       if (clean.length >= 4 && normalizedOut.includes(clean)) {
         leaked.push(span);
       }

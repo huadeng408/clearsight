@@ -329,6 +329,8 @@ export class ClearSightHybridClient {
   private ai: AI | null = null;
   private readonly ensureAppCheck?: () => Promise<void>;
   private readonly inFlightByKey = new Map<string, Promise<EdgeShieldReport>>();
+  private readonly edgeModelCache = new Map<string, GenerativeModel>();
+  private edgeDeviceChain: Promise<unknown> = Promise.resolve();
   public readonly repository: FirestoreActuaryRepository;
   private readonly modelResolver: () => { primary: string; fallback: string };
 
@@ -370,9 +372,49 @@ export class ClearSightHybridClient {
     };
   }
 
+  private buildEdgeInCloudParams(primaryModel: string) {
+    return {
+      model: primaryModel,
+      systemInstruction: EDGE_SHIELD_SYSTEM_PROMPT,
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseJsonSchema: PLAIN_EDGE_JSON_SCHEMA,
+      },
+    };
+  }
+
+  private getOrCreateEdgeModel(ai: AI, modePref: HybridModePreference): GenerativeModel {
+    const { primary } = this.modelResolver();
+    const cacheKey = modePref === 'only_on_device' ? 'only_on_device' : `prefer_on_device:${primary}`;
+    const cached = this.edgeModelCache.get(cacheKey);
+    if (cached) return cached;
+
+    const onDeviceParams = this.buildEdgeOnDeviceParams();
+    const created =
+      modePref === 'only_on_device'
+        ? getGenerativeModel(ai, { mode: InferenceMode.ONLY_ON_DEVICE, onDeviceParams })
+        : getGenerativeModel(ai, {
+            mode: InferenceMode.PREFER_ON_DEVICE,
+            onDeviceParams,
+            inCloudParams: this.buildEdgeInCloudParams(primary),
+          });
+    this.edgeModelCache.set(cacheKey, created);
+    return created;
+  }
+
+  private enqueueEdgeDeviceOp<T>(op: () => Promise<T>): Promise<T> {
+    const next = this.edgeDeviceChain.then(op, op);
+    this.edgeDeviceChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   /**
    * Explicitly warms up and triggers on-device Gemini Nano download via `@firebase/ai`
-   * `GenerativeModel.initializeDeviceModel()` upon user interaction.
+   * `GenerativeModel.initializeDeviceModel()` upon user interaction, reusing the cached
+   * `GenerativeModel` instance so `downloadPromise` and `oldSession` persist across calls.
    */
   public async warmupDeviceModel(
     modePref: HybridModePreference = 'prefer_on_device',
@@ -381,15 +423,7 @@ export class ClearSightHybridClient {
     try {
       const ai = await this.resolveAi();
       if (!ai) return false;
-      const onDeviceParams = this.buildEdgeOnDeviceParams();
-      const model =
-        modePref === 'only_on_device'
-          ? getGenerativeModel(ai, { mode: InferenceMode.ONLY_ON_DEVICE, onDeviceParams })
-          : getGenerativeModel(ai, {
-              mode: InferenceMode.PREFER_ON_DEVICE,
-              onDeviceParams,
-              inCloudParams: { model: this.modelResolver().primary },
-            });
+      const model = this.getOrCreateEdgeModel(ai, modePref);
       await model.initializeDeviceModel(onDownloadProgress);
       return true;
     } catch {
@@ -430,18 +464,16 @@ export class ClearSightHybridClient {
     const task = (async (): Promise<EdgeShieldReport> => {
       const t0 = performance.now();
       const equalSizeCssBlind = hasEqualSizeConfirmshamingGeometry(cluster.controls);
-      const onDeviceParams = this.buildEdgeOnDeviceParams();
 
       const ai = await this.resolveAi();
       if (ai) {
         if (modePref === 'only_on_device') {
           try {
-            const strictLocalModel: GenerativeModel = getGenerativeModel(ai, {
-              mode: InferenceMode.ONLY_ON_DEVICE,
-              onDeviceParams,
-            });
+            const strictLocalModel = this.getOrCreateEdgeModel(ai, 'only_on_device');
             await strictLocalModel.initializeDeviceModel();
-            const res = await strictLocalModel.generateContent(promptPayload);
+            const res = await this.enqueueEdgeDeviceOp(() =>
+              strictLocalModel.generateContent(promptPayload),
+            );
             const validated = parseAndValidateEdgeJson(res.response.text(), cluster.extractedOffer);
             if (validated) {
               return assembleEdgeShieldReport({
@@ -457,21 +489,10 @@ export class ClearSightHybridClient {
         } else {
           assertZeroPiiEgress(promptPayload, redactedSpans);
           const { primary } = this.modelResolver();
-          const inCloudParams = {
-            model: primary,
-            systemInstruction: EDGE_SHIELD_SYSTEM_PROMPT,
-            generationConfig: {
-              responseMimeType: 'application/json',
-              responseJsonSchema: PLAIN_EDGE_JSON_SCHEMA,
-            },
-          };
+          const inCloudParams = this.buildEdgeInCloudParams(primary);
 
           try {
-            const hybridModel: GenerativeModel = getGenerativeModel(ai, {
-              mode: InferenceMode.PREFER_ON_DEVICE,
-              onDeviceParams,
-              inCloudParams,
-            });
+            const hybridModel = this.getOrCreateEdgeModel(ai, 'prefer_on_device');
             let initTimer: ReturnType<typeof setTimeout> | undefined;
             try {
               await Promise.race([
@@ -484,7 +505,9 @@ export class ClearSightHybridClient {
             } finally {
               if (initTimer !== undefined) clearTimeout(initTimer);
             }
-            const res = await hybridModel.generateContent(promptPayload);
+            const res = await this.enqueueEdgeDeviceOp(() =>
+              hybridModel.generateContent(promptPayload),
+            );
             const validated = parseAndValidateEdgeJson(res.response.text(), cluster.extractedOffer);
             if (validated) {
               const src: VerifiedInferenceSource =
@@ -539,6 +562,7 @@ export class ClearSightHybridClient {
     rawTermsText: string;
     externalTermsUrl?: string | null;
     pdfBase64NoPrefix?: string | null;
+    additionalRedactedSpans?: string[];
     unassumedOffer?: boolean;
     forceFreshCloud?: boolean;
   }): Promise<CloudContractActuaryReport> {
@@ -547,13 +571,17 @@ export class ClearSightHybridClient {
       rawTermsText,
       externalTermsUrl,
       pdfBase64NoPrefix,
+      additionalRedactedSpans,
       unassumedOffer,
       forceFreshCloud,
     } = params;
 
     const scrubbedText = scrubPersonalIdentifiers(rawTermsText);
     let combinedScrubbedTerms = scrubbedText.sanitizedText;
-    const allRedactedSpans = [...scrubbedText.redactedSpans];
+    const allRedactedSpans = [
+      ...(additionalRedactedSpans ?? []),
+      ...scrubbedText.redactedSpans,
+    ];
     let usedLocalPdfAirlock = Boolean(pdfBase64NoPrefix);
 
     // Fetch & scrub external URLs locally (Fail-Closed on CORS/binary/scanned PDFs; zero cloud urlContext reconnection!)
@@ -597,8 +625,9 @@ export class ClearSightHybridClient {
       throw new Error('Firebase AI Logic is not configured; check VITE_FIREBASE_* keys.');
     }
 
+    const effectiveUnassumed = Boolean(unassumedOffer || offer.recurringPrice <= 0);
     const promptText = buildCloudActuaryPrompt(offer, combinedScrubbedTerms, safeExternalUrl, {
-      unassumedOffer,
+      unassumedOffer: effectiveUnassumed,
     });
     assertZeroPiiEgress(promptText, allRedactedSpans);
 
