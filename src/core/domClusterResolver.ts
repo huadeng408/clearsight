@@ -596,12 +596,17 @@ export function scanDecisionCluster(container: HTMLElement): ControlClusterSnaps
     ),
   );
   const suspendedClasses: Array<{ el: HTMLElement; cls: string }> = [];
+  const prevTransitions = new Map<HTMLElement, string>();
 
   try {
     if (transientClasses.length > 0 && typeof container.querySelectorAll === 'function') {
       for (const cls of transientClasses) {
         container.querySelectorAll<HTMLElement>(`.${cls}`).forEach((el) => {
           if (el.classList?.contains(cls)) {
+            if (!prevTransitions.has(el) && el.style) {
+              prevTransitions.set(el, el.style.transition ?? '');
+              el.style.transition = 'none';
+            }
             el.classList.remove(cls);
             suspendedClasses.push({ el, cls });
           }
@@ -742,6 +747,9 @@ export function scanDecisionCluster(container: HTMLElement): ControlClusterSnaps
   } finally {
     for (const item of suspendedClasses) {
       item.el.classList?.add(item.cls);
+    }
+    for (const [el, prev] of prevTransitions.entries()) {
+      if (el.style) el.style.transition = prev;
     }
   }
 }
