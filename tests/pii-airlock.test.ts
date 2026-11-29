@@ -1270,3 +1270,204 @@ test('Seam S3.16: Enforces MV3 fetchCrossOriginTerms MIME Fail-Closed, decodes U
     globalThis.fetch = prevFetch;
   }
 });
+
+test('Seam S3.17: Scrubs cross-line Td PDF emails/cards/phones/SSNs, TLD/multi-line wraps, AND HTML <wbr>/inline-tag/entity credentials in O(N) without double-decoding', async () => {
+  const { fetchCrossOriginTerms } = await import('../src/extension/background.ts');
+  const { fetchAndScrubVerifiedExternalUrl } = await import('../src/core/piiAirlockGuard.ts');
+
+  // 1. Exact Red-Team Probe P2 + adversarial multi-wrap PDF streams:
+  //    - Cross-line `alex@stu\ndio.org` & `alex.riv\nera@studio.org`
+  //    - TLD wrap `(alex@studio.c)` + `(om)` AND complete email `(bob@studio.com)` + `(active)` prose preservation
+  //    - Stacked wrap before `@`: `(carol@studio.org)` + `(dave.smith)` + `(@acme.io)`
+  //    - 3-line local atom wrap: `(erin.ri)` + `(ve)` + `(ra@studio.org)`
+  //    - Mid-digit-group SSN `(123-4)` + `(5-6789)`, phone `((415) 89)` + `(0-2311)`, masked card `(Visa •••• 48)` + `(29)`, and Luhn card
+  const pdfStream = [
+    'BT /F1 11 Tf 72 720 Td (Terms Section 9.2 Notice) Tj',
+    '0 -16 Td (Contact alex@stu) Tj 0 -16 Td (dio.org and alex.riv) Tj 0 -16 Td (era@studio.org active) Tj',
+    '0 -16 Td (TldWrap frank@studio.c) Tj 0 -16 Td (om EndWrap grace@studio.com) Tj 0 -16 Td (retainedword;) Tj',
+    '0 -16 Td (carol@studio.org) Tj 0 -16 Td (dave.smith) Tj 0 -16 Td (@acme.io) Tj',
+    '0 -16 Td (erin.ri) Tj 0 -16 Td (ve) Tj 0 -16 Td (ra@studio.org) Tj',
+    '0 -16 Td (SSN 123-4) Tj 0 -16 Td (5-6789 Visa **** 48) Tj 0 -16 Td (29) Tj',
+    '0 -16 Td (Card 4532 0151) Tj 0 -16 Td (1283 0366 Tel (415) 89) Tj 0 -16 Td (0-2311 end) Tj ET',
+  ].join('\n');
+  const pdfB64 = buildRealFlatePdfBase64(pdfStream);
+  const pdfAudit = inspectAndScrubPdfPayload(pdfB64);
+  assert.equal(pdfAudit.redactionCount, 11);
+  for (const leakedToken of [
+    'alex@stu',
+    'dio.org',
+    'alex.riv',
+    'era@studio.org',
+    'frank@studio',
+    'grace@studio',
+    'carol@studio',
+    'dave.smith',
+    '@acme.io',
+    'erin.ri',
+    'ra@studio.org',
+    '123-4',
+    '5-6789',
+    '4829',
+    '4532',
+    '1283',
+    '890-',
+    '0-2311',
+    '2311',
+  ]) {
+    assert.equal(
+      pdfAudit.scrubbedExtractedText.includes(leakedToken),
+      false,
+      `PDF leaked "${leakedToken}" in: ${pdfAudit.scrubbedExtractedText}`,
+    );
+  }
+  assert.equal(pdfAudit.scrubbedExtractedText.includes('Terms Section 9.2 Notice'), true);
+  assert.equal(pdfAudit.scrubbedExtractedText.includes('retainedword'), true);
+
+  // Defense-in-depth: subdomain dot wraps, unlisted TLD wraps (`.l\naw`), spaced dots, prefix syllables, & ReDoS immunity
+  const extraPdfStream = [
+    'BT /F1 11 Tf 72 720 Td (Subdomain wraps Clauses Section 9.2:) Tj',
+    '0 -16 Td (alex@a.b.) Tj 0 -16 Td (org) Tj',
+    '0 -16 Td (alex@mail.studio) Tj 0 -16 Td (.org) Tj',
+    '0 -16 Td (alex@firm.l) Tj 0 -16 Td (aw) Tj',
+    '0 -16 Td (an) Tj 0 -16 Td (drew@studio.org) Tj',
+    '0 -16 Td (no) Tj 0 -16 Td (ah@studio.org) Tj',
+    '0 -16 Td (he) Tj 0 -16 Td (len@studio.org) Tj',
+    '0 -16 Td (ry) Tj 0 -16 Td (an) Tj 0 -16 Td (.smith@studio.org) Tj',
+    '0 -16 Td (erin.) Tj 0 -16 Td (to) Tj 0 -16 Td (m@studio.org) Tj',
+    '0 -16 Td (john.) Tj 0 -16 Td (us) Tj 0 -16 Td (er@studio.org) Tj',
+    '0 -16 Td (admin) Tj 0 -16 Td (@studio.org) Tj',
+    '0 -16 Td (contact) Tj 0 -16 Td (@studio.org) Tj ET',
+  ].join('\n');
+  const extraPdfAudit = inspectAndScrubPdfPayload(buildRealFlatePdfBase64(extraPdfStream));
+  assert.equal(extraPdfAudit.redactionCount, 11);
+  assert.equal(
+    extraPdfAudit.scrubbedExtractedText,
+    `Subdomain wraps Clauses Section 9.2: ${Array(11).fill('[EMAIL_REDACTED_ON_DEVICE]').join(' ')}`,
+  );
+
+  const spacedDotScrub = scrubPersonalIdentifiers(
+    'Spaced1: alex@studio . org Spaced2: alex . rivera @ studio . org',
+  );
+  assert.equal(spacedDotScrub.redactionCount, 2);
+  assert.equal(spacedDotScrub.sanitizedText.includes('alex'), false);
+  assert.equal(spacedDotScrub.sanitizedText.includes('rivera'), false);
+  assert.throws(() => assertZeroPiiEgress('Leak alex@studio . org end'), PiiAirlockEgressError);
+  assert.throws(() => assertZeroPiiEgress('Leak alex@firm.l\naw end'), PiiAirlockEgressError);
+  assert.throws(() => assertZeroPiiEgress('Leak alex@studio.c\nom end'), PiiAirlockEgressError);
+  assert.throws(() => assertZeroPiiEgress('Leak 123-4\n5-6789 end'), PiiAirlockEgressError);
+  assert.throws(() => assertZeroPiiEgress('Leak (415) 89\n0-2311 end'), PiiAirlockEgressError);
+
+  // Zero-overlap EMAIL_DOM_WRAP_GUARD linear check on 160 KB separator lines after `@`
+  const redosSepCheck = scrubPersonalIdentifiers(`a@b\n${'-'.repeat(160000)}\n${'a-'.repeat(40000)}`);
+  assert.equal(redosSepCheck.redactionCount, 0);
+
+  // 2. Exact Red-Team Probe P2 + adversarial HTML phase-order, entity-in-tag, attribute `>`, newline entities, & zero double-decode
+  const prevFetch = globalThis.fetch;
+  try {
+    const htmlBody = [
+      '<html><body><p>Subscription Clause Section 9.2:</p>',
+      '<p>Wrap1: alex@stu\ndio.org Wrap2: alex.riv\nera@studio.org</p>',
+      '<p>Wbr: alex@stu<wbr>dio.org Span: alex@<span>stu</span>dio.org Comment: alex@stu<!--x-->dio.org</p>',
+      '<p>EntityInSpan: alex@stu<span>&#100;</span>io.org DotSpan: alex.<span>&#114;ivera</span>@studio.org PctSpan: alex%<span>20</span>@studio.org</p>',
+      '<p>AttrGt: alex@<span title="a>b">stu</span>dio.org InsTag: alex@<ins>stu</ins>dio.org KbdTag: bob@<kbd>stu</kbd>dio.org</p>',
+      '<p>NlEnt: alex@stu&#10;dio.org HexNl: bob@stu&#x0a;dio.org NamedNl: carol@stu&NewLine;dio.org TabEnt: dave&Tab;@studio.org</p>',
+      '<p>Entities: alex&commat;studio&period;org SSN: 123&hyphen;45&hyphen;6789 Card: 4532&shy;0151&shy;1283&shy;0366</p>',
+      '</body></html>',
+    ].join('\n');
+    globalThis.fetch = (async () =>
+      new Response(htmlBody, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      })) as typeof fetch;
+
+    const webHtml = await fetchAndScrubVerifiedExternalUrl('https://vendor.example/html-terms');
+    assert.equal(webHtml.redactionCount, 18);
+    for (const forbidden of [
+      'alex',
+      'bob',
+      'carol',
+      'dave',
+      'dio.org',
+      'io.org',
+      'studio',
+      '123-',
+      '6789',
+      '4532',
+      '0366',
+      '&commat;',
+      '&period;',
+      'a>b',
+    ]) {
+      assert.equal(
+        webHtml.scrubbedPlainText.includes(forbidden),
+        false,
+        `Leaked "${forbidden}" in webHtml: ${webHtml.scrubbedPlainText}`,
+      );
+    }
+
+    const mv3Html = await fetchCrossOriginTerms('https://vendor.example/html-terms');
+    assert.equal(mv3Html.ok, true);
+    assert.equal(mv3Html.plainText.includes('alex'), false);
+    assert.equal(mv3Html.plainText.includes('dio.org'), false);
+    assert.equal(mv3Html.plainText.includes('4532'), false);
+
+    // 3. Single-pass entity decoding MUST NOT double-decode escaped literal entity docs (`&#38;commat;`, `&#x26;#64;`, `&amp;commat;`)
+    const escapedEntityHtml =
+      '<p>Terms Section 9.2 Literal entity docs: foo&#38;commat;bar.org and foo&#x26;#64;bar.org and user&amp;commat;example.com</p>';
+    globalThis.fetch = (async () =>
+      new Response(escapedEntityHtml, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      })) as typeof fetch;
+    const escapedRes = await fetchAndScrubVerifiedExternalUrl('https://vendor.example/escaped-docs');
+    assert.equal(escapedRes.redactionCount, 0);
+    assert.equal(escapedRes.scrubbedPlainText.includes('foo&commat;bar.org'), true);
+    assert.equal(escapedRes.scrubbedPlainText.includes('foo&#64;bar.org'), true);
+    assert.equal(escapedRes.scrubbedPlainText.includes('user&commat;example.com'), true);
+
+    // 3b. Sibling inline elements (`</span><span>`) MUST preserve boundaries (`2026`, `ext`) while prefix tags (`<span>alex.</span>rivera@...`) redact whole
+    const siblingInlineHtml = [
+      '<html><body><p>Terms Section 9.2:</p>',
+      '<p><span>alex@studio.org</span><span>2026</span></p>',
+      '<p><span>123-45-6789</span><span>2026</span></p>',
+      '<p><span>(415) 890-2311</span><span>ext</span></p>',
+      '<p><span>alex.</span>rivera@studio.org</p>',
+      '<p><span>bob@acme.io</span><span>carol@acme.io</span></p>',
+      '</body></html>',
+    ].join('\n');
+    globalThis.fetch = (async () =>
+      new Response(siblingInlineHtml, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      })) as typeof fetch;
+    const siblingRes = await fetchAndScrubVerifiedExternalUrl('https://vendor.example/sibling-spans');
+    assert.equal(siblingRes.redactionCount, 6);
+    assert.equal(siblingRes.scrubbedPlainText.includes('[EMAIL_REDACTED_ON_DEVICE] 2026'), true);
+    assert.equal(siblingRes.scrubbedPlainText.includes('[ID_REDACTED_ON_DEVICE] 2026'), true);
+    assert.equal(siblingRes.scrubbedPlainText.includes('[PHONE_REDACTED_ON_DEVICE] ext'), true);
+    for (const leaked of ['alex', 'rivera', '123-45', '890-2311', 'bob', 'carol', 'acme']) {
+      assert.equal(
+        siblingRes.scrubbedPlainText.includes(leaked),
+        false,
+        `Sibling inline HTML leaked "${leaked}": ${siblingRes.scrubbedPlainText}`,
+      );
+    }
+
+    // 4. Adversarial unclosed/repeated comments & tags execute linearly (no ReDoS / O(N^2) hang)
+    for (const adversarialHtml of [
+      `<p>Clause 9.2</p>a${'<!--x-->'.repeat(5000)} `,
+      `<p>Clause 9.2</p>${'a<!--'.repeat(32000)}`,
+      `<p>Clause 9.2</p>${'<span title="a>b">x</span>'.repeat(10000)}`,
+    ]) {
+      globalThis.fetch = (async () =>
+        new Response(adversarialHtml, {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        })) as typeof fetch;
+      const advRes = await fetchAndScrubVerifiedExternalUrl('https://vendor.example/adv-html');
+      assert.equal(advRes.scrubbedPlainText.includes('Clause 9.2'), true);
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});

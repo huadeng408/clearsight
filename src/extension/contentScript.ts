@@ -162,8 +162,12 @@ function renderTopLayerMarkers(): void {
 }
 
 function performScan(): TabScanResponse {
+  cleanupSurgicalMarkers();
   const container = resolveActiveDecisionContainer(document) ?? document.body;
   const cluster = scanDecisionCluster(container);
+  if (latestShield) {
+    renderTopLayerMarkers();
+  }
   return {
     ok: true,
     pageUrl: window.location.href,
@@ -190,10 +194,15 @@ export function executeSafeExit(
         isCheck &&
         (el as HTMLInputElement).checked
       ) {
-        (el as HTMLInputElement).checked = false;
-        if (typeof Event === 'function' && typeof el.dispatchEvent === 'function') {
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
+        if (typeof (el as HTMLElement).click === 'function') {
+          (el as HTMLElement).click();
+        }
+        if ((el as HTMLInputElement).checked) {
+          (el as HTMLInputElement).checked = false;
+          if (typeof Event === 'function' && typeof el.dispatchEvent === 'function') {
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }
         }
         uncheckedCount++;
       }

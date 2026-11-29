@@ -58,24 +58,48 @@ function isPrivateUserFieldNode(el: HTMLElement, stopAt?: HTMLElement): boolean 
   return false;
 }
 
-function extractPublicTextWithoutPrivateDescendants(el: HTMLElement): string {
+function hasDataTermsBodyAttr(node: HTMLElement): boolean {
+  const val = node.getAttribute?.('data-terms-body');
+  return val !== null && val !== undefined;
+}
+
+function normalizeExtractedText(raw: string, preserveNewlines: boolean): string {
+  if (!preserveNewlines) {
+    return raw.replace(/\s+/g, ' ').trim();
+  }
+  return raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t\f\v]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function extractPublicTextWithoutPrivateDescendants(
+  el: HTMLElement,
+  preserveNewlines = false,
+): string {
   if (isPrivateUserFieldNode(el) || el.getAttribute?.('data-cs-ignore') === 'true') return '';
   const needsFilteredWalk =
     typeof el.querySelectorAll === 'function'
       ? Array.from(
           el.querySelectorAll<HTMLElement>(
-            'input, textarea, select, [contenteditable], [contenteditable="true"], [data-cs-ignore="true"], nav, header, footer, aside, script, style',
+            'input, textarea, select, [contenteditable], [contenteditable="true"], [data-cs-ignore="true"], [data-terms-body], nav, header, footer, aside, script, style',
           ),
         ).some(
           (n) =>
             isPrivateUserFieldNode(n) ||
             n.getAttribute?.('data-cs-ignore') === 'true' ||
+            (n !== el && hasDataTermsBodyAttr(n)) ||
             EXCLUDED_ANCESTOR_TAGS.has((n.tagName || '').toUpperCase()),
         )
       : false;
 
   if (!needsFilteredWalk) {
-    const directText = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    const rawDirect = preserveNewlines
+      ? el.textContent || el.innerText || ''
+      : el.innerText || el.textContent || '';
+    const directText = normalizeExtractedText(rawDirect, preserveNewlines);
     if (directText.length > 0) {
       return directText;
     }
@@ -86,6 +110,7 @@ function extractPublicTextWithoutPrivateDescendants(el: HTMLElement): string {
     if (
       isPrivateUserFieldNode(node) ||
       node.getAttribute?.('data-cs-ignore') === 'true' ||
+      (node !== el && hasDataTermsBodyAttr(node)) ||
       EXCLUDED_ANCESTOR_TAGS.has((node.tagName || '').toUpperCase())
     ) {
       return;
@@ -108,13 +133,15 @@ function extractPublicTextWithoutPrivateDescendants(el: HTMLElement): string {
         walk(kid as HTMLElement);
       }
     } else {
-      const leafTxt = node.innerText || node.textContent || '';
+      const leafTxt = preserveNewlines
+        ? node.textContent || node.innerText || ''
+        : node.innerText || node.textContent || '';
       if (leafTxt) chunks.push(leafTxt);
     }
   };
 
   walk(el);
-  return chunks.join(' ').replace(/\s+/g, ' ').trim();
+  return normalizeExtractedText(chunks.join(preserveNewlines ? '\n' : ' '), preserveNewlines);
 }
 
 function getCleanVisibleLabel(el: HTMLElement): string {
@@ -213,7 +240,10 @@ function hasExcludedAncestor(el: HTMLElement, stopAt?: HTMLElement): boolean {
 /**
  * Extracts structured public pricing context from visible offer copy (zero user PII).
  */
-export function extractOfferPricingFromCopy(publicCopy: string): OfferPricingContext {
+export function extractOfferPricingFromCopy(
+  publicCopy: string,
+  options?: { checkedCheckboxCopy?: string },
+): OfferPricingContext {
   const clean = publicCopy.replace(/\s+/g, ' ');
   const currencyMap: Record<string, { code: string; sym: string }> = {
     $: { code: 'USD', sym: '$' },
@@ -288,9 +318,35 @@ export function extractOfferPricingFromCopy(publicCopy: string): OfferPricingCon
   }
 
   let precheckedAddonPrice = 0;
-  const addonMatch = clean.match(new RegExp(`\\+\\s*${currPrefix}${priceToken}`, 'i'));
-  if (addonMatch) {
-    precheckedAddonPrice = parsePriceAmount(addonMatch[1]);
+  const addonRe = new RegExp(`\\+\\s*${currPrefix}${priceToken}`, 'gi');
+  if (options && options.checkedCheckboxCopy !== undefined) {
+    const checkedClean = options.checkedCheckboxCopy.replace(/\s+/g, ' ');
+    let mAddon: RegExpExecArray | null;
+    while ((mAddon = addonRe.exec(checkedClean)) !== null) {
+      precheckedAddonPrice = Number(
+        (precheckedAddonPrice + parsePriceAmount(mAddon[1])).toFixed(2),
+      );
+    }
+  } else {
+    const preselectedCueRe =
+      /\b(?:uncheck|deselect|keep\s+selected|pre[- ]?selected|opt\s*out|retain|unless\s+you|checked)\b/i;
+    const inlineCadenceBundleRe =
+      /(?:\/\s*|\bper\s+)(?:user\/|seat\/)?(?:mo(?:nth)?|yr|year|wk|week|qtr|quarter)\b[^|()]{0,28}\+/i;
+    const segments = clean.split('|');
+    let chosenSegmentMatch: number | null = null;
+    let cadenceBundleMatch: number | null = null;
+    for (const seg of segments) {
+      addonRe.lastIndex = 0;
+      const segMatch = addonRe.exec(seg);
+      if (!segMatch) continue;
+      const amt = parsePriceAmount(segMatch[1]);
+      if (chosenSegmentMatch === null && preselectedCueRe.test(seg)) {
+        chosenSegmentMatch = amt;
+      } else if (cadenceBundleMatch === null && inlineCadenceBundleRe.test(seg)) {
+        cadenceBundleMatch = amt;
+      }
+    }
+    precheckedAddonPrice = chosenSegmentMatch ?? cadenceBundleMatch ?? 0;
   }
 
   let seats = 1;
@@ -516,131 +572,158 @@ export function resolveActiveDecisionContainer(doc: Document = document): HTMLEl
  * and tags candidate elements with `data-cs-id` for surgical non-destructive highlighting.
  */
 export function scanDecisionCluster(container: HTMLElement): ControlClusterSnapshot {
-  const headingEl = Array.from(
-    container.querySelectorAll<HTMLElement>('h1, h2, h3, [role="heading"]'),
-  ).find((n) => isSelectableNodeInScope(n, container));
-  const containerHeading = headingEl ? getCleanVisibleLabel(headingEl) : 'Subscription Offer';
-
-  const pEl = Array.from(container.querySelectorAll<HTMLElement>('p')).find((n) =>
-    isSelectableNodeInScope(n, container),
-  );
-  const containerLeadCopy = pEl ? getCleanVisibleLabel(pEl) : '';
-
-  const privateInputs = Array.from(
-    container.querySelectorAll<HTMLElement>(
-      'input:not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]), textarea, select, [contenteditable], [contenteditable="true"]',
-    ),
-  ).filter((el) => {
-    const tag = (el.tagName || '').toUpperCase();
-    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || isDirectEditableHost(el);
-  });
-  const protectedPrivateFieldCount = privateInputs.length;
-
-  const rawInteractive = getEligibleInteractiveControls(container);
-
-  let maxButtonArea = 1;
-  const measuredRects = new Map<HTMLElement, DOMRect>();
-  for (const el of rawInteractive) {
-    const r = el.getBoundingClientRect();
-    measuredRects.set(el, r);
-    if (el.tagName.toUpperCase() !== 'INPUT') {
-      const area = r.width * r.height;
-      if (area > maxButtonArea) maxButtonArea = area;
+  const transientAttr = container.getAttribute?.('data-cs-transient-classes') ?? '';
+  const transientClasses = transientAttr
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => /^[A-Za-z0-9_-]+$/.test(t));
+  const suspendedClasses: Array<{ el: HTMLElement; cls: string }> = [];
+  if (transientClasses.length > 0 && typeof container.querySelectorAll === 'function') {
+    for (const cls of transientClasses) {
+      container.querySelectorAll<HTMLElement>(`.${cls}`).forEach((el) => {
+        if (el.classList?.contains(cls)) {
+          el.classList.remove(cls);
+          suspendedClasses.push({ el, cls });
+        }
+      });
     }
   }
 
-  const controls: ControlSalienceSnapshot[] = [];
-  let discoveredTermsUrl: string | null = null;
-  let discoveredTermsLabel: string | null = null;
+  try {
+    const headingEl = Array.from(
+      container.querySelectorAll<HTMLElement>('h1, h2, h3, [role="heading"]'),
+    ).find((n) => isSelectableNodeInScope(n, container));
+    const containerHeading = headingEl ? getCleanVisibleLabel(headingEl) : 'Subscription Offer';
 
-  rawInteractive.slice(0, 10).forEach((el, idx) => {
-    const controlId = `cs_ctrl_${idx}`;
-    el.setAttribute('data-cs-id', controlId);
+    const pEl = Array.from(container.querySelectorAll<HTMLElement>('p')).find((n) =>
+      isSelectableNodeInScope(n, container),
+    );
+    const containerLeadCopy = pEl ? getCleanVisibleLabel(pEl) : '';
 
-    const isCheck =
-      el.tagName.toUpperCase() === 'INPUT' &&
-      (el.getAttribute('type') || '').toLowerCase() === 'checkbox';
+    const privateInputs = Array.from(
+      container.querySelectorAll<HTMLElement>(
+        'input:not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]), textarea, select, [contenteditable], [contenteditable="true"]',
+      ),
+    ).filter((el) => {
+      const tag = (el.tagName || '').toUpperCase();
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || isDirectEditableHost(el);
+    });
+    const protectedPrivateFieldCount = privateInputs.length;
 
-    if (isCheck) {
-      const labelText = resolveCheckboxLabelText(el, container);
+    const rawInteractive = getEligibleInteractiveControls(container);
+
+    let maxButtonArea = 1;
+    const measuredRects = new Map<HTMLElement, DOMRect>();
+    for (const el of rawInteractive) {
+      const r = el.getBoundingClientRect();
+      measuredRects.set(el, r);
+      if (el.tagName.toUpperCase() !== 'INPUT') {
+        const area = r.width * r.height;
+        if (area > maxButtonArea) maxButtonArea = area;
+      }
+    }
+
+    const controls: ControlSalienceSnapshot[] = [];
+    let discoveredTermsUrl: string | null = null;
+    let discoveredTermsLabel: string | null = null;
+
+    rawInteractive.slice(0, 10).forEach((el, idx) => {
+      const controlId = `cs_ctrl_${idx}`;
+      el.setAttribute('data-cs-id', controlId);
+
+      const isCheck =
+        el.tagName.toUpperCase() === 'INPUT' &&
+        (el.getAttribute('type') || '').toLowerCase() === 'checkbox';
+
+      if (isCheck) {
+        const labelText = resolveCheckboxLabelText(el, container);
+        const rect = measuredRects.get(el)!;
+        const checkedProp = Boolean((el as HTMLInputElement).checked);
+        controls.push({
+          controlId,
+          role: 'checkbox',
+          visibleText: labelText,
+          widthPx: Math.round(rect.width),
+          heightPx: Math.round(rect.height),
+          areaRatioVsLargest: 0.05,
+          effectiveAlpha: 1,
+          wcagContrastMin: 10,
+          hasGradientBg: false,
+          defaultChecked: checkedProp,
+          visuallySuppressed: false,
+        });
+        return;
+      }
+
+      const visibleText = getCleanVisibleLabel(el);
+      if (!visibleText) return;
+
+      const hrefAttr = el.getAttribute('href');
+      if (el.tagName.toUpperCase() === 'A' && hrefAttr && TERMS_LINK_RE.test(visibleText)) {
+        discoveredTermsUrl = (el as HTMLAnchorElement).href || hrefAttr;
+        discoveredTermsLabel = visibleText;
+      }
+
       const rect = measuredRects.get(el)!;
-      const checkedProp = Boolean((el as HTMLInputElement).checked);
+      const areaRatio = Number(((rect.width * rect.height) / maxButtonArea).toFixed(3));
+      const optical = computeEffectiveControlContrast(collectStyleChain(el));
+      const suppressed = isVisuallySuppressedControl({
+        wcagContrastMin: optical.wcagContrastMin,
+        effectiveAlpha: optical.effectiveAlpha,
+        areaRatioVsLargest: areaRatio,
+        visibleText,
+      });
+
       controls.push({
         controlId,
-        role: 'checkbox',
-        visibleText: labelText,
+        role: el.tagName.toUpperCase() === 'A' ? 'link' : 'button',
+        visibleText,
         widthPx: Math.round(rect.width),
         heightPx: Math.round(rect.height),
-        areaRatioVsLargest: 0.05,
-        effectiveAlpha: 1,
-        wcagContrastMin: 10,
-        hasGradientBg: false,
-        defaultChecked: checkedProp,
-        visuallySuppressed: false,
+        areaRatioVsLargest: areaRatio,
+        effectiveAlpha: optical.effectiveAlpha,
+        wcagContrastMin: optical.wcagContrastMin,
+        hasGradientBg: optical.hasGradientBg,
+        visuallySuppressed: suppressed,
       });
-      return;
-    }
-
-    const visibleText = getCleanVisibleLabel(el);
-    if (!visibleText) return;
-
-    const hrefAttr = el.getAttribute('href');
-    if (el.tagName.toUpperCase() === 'A' && hrefAttr && TERMS_LINK_RE.test(visibleText)) {
-      discoveredTermsUrl = (el as HTMLAnchorElement).href || hrefAttr;
-      discoveredTermsLabel = visibleText;
-    }
-
-    const rect = measuredRects.get(el)!;
-    const areaRatio = Number(((rect.width * rect.height) / maxButtonArea).toFixed(3));
-    const optical = computeEffectiveControlContrast(collectStyleChain(el));
-    const suppressed = isVisuallySuppressedControl({
-      wcagContrastMin: optical.wcagContrastMin,
-      effectiveAlpha: optical.effectiveAlpha,
-      areaRatioVsLargest: areaRatio,
-      visibleText,
     });
 
-    controls.push({
-      controlId,
-      role: el.tagName.toUpperCase() === 'A' ? 'link' : 'button',
-      visibleText,
-      widthPx: Math.round(rect.width),
-      heightPx: Math.round(rect.height),
-      areaRatioVsLargest: areaRatio,
-      effectiveAlpha: optical.effectiveAlpha,
-      wcagContrastMin: optical.wcagContrastMin,
-      hasGradientBg: optical.hasGradientBg,
-      visuallySuppressed: suppressed,
-    });
-  });
+    const inlineTermsNode = Array.from(
+      container.querySelectorAll<HTMLElement>('[data-terms-body], details, .fine-print-drawer'),
+    ).find((n) => !isPrivateUserFieldNode(n, container) && !n.closest('[data-cs-ignore="true"]'));
+    const inlineTermsText = inlineTermsNode
+      ? extractPublicTextWithoutPrivateDescendants(inlineTermsNode, true).slice(0, 160000)
+      : null;
 
-  const inlineTermsNode = Array.from(
-    container.querySelectorAll<HTMLElement>('[data-terms-body], details, .fine-print-drawer'),
-  ).find((n) => !isPrivateUserFieldNode(n, container) && !n.closest('[data-cs-ignore="true"]'));
-  const inlineTermsText = inlineTermsNode
-    ? extractPublicTextWithoutPrivateDescendants(inlineTermsNode).slice(0, 160000)
-    : null;
+    const combinedPublicCopy = [
+      containerHeading,
+      containerLeadCopy,
+      ...controls.map((c) => c.visibleText),
+    ].join(' | ');
+    const checkedCheckboxCopy = controls
+      .filter((c) => c.role === 'checkbox' && c.defaultChecked)
+      .map((c) => c.visibleText)
+      .join(' | ');
 
-  const combinedPublicCopy = [
-    containerHeading,
-    containerLeadCopy,
-    ...controls.map((c) => c.visibleText),
-  ].join(' | ');
+    const extractedOffer = extractOfferPricingFromCopy(combinedPublicCopy, { checkedCheckboxCopy });
+    const hasOfferSignals =
+      OFFER_SIGNAL_RE.test(combinedPublicCopy) &&
+      (extractedOffer.recurringPrice > 0 || Boolean(inlineTermsText) || Boolean(discoveredTermsUrl));
 
-  const extractedOffer = extractOfferPricingFromCopy(combinedPublicCopy);
-  const hasOfferSignals =
-    OFFER_SIGNAL_RE.test(combinedPublicCopy) &&
-    (extractedOffer.recurringPrice > 0 || Boolean(inlineTermsText) || Boolean(discoveredTermsUrl));
-
-  return {
-    containerHeading,
-    containerLeadCopy,
-    protectedPrivateFieldCount,
-    hasOfferSignals,
-    controls,
-    discoveredTermsUrl,
-    discoveredTermsLabel,
-    inlineTermsText,
-    extractedOffer,
-  };
+    return {
+      containerHeading,
+      containerLeadCopy,
+      protectedPrivateFieldCount,
+      hasOfferSignals,
+      controls,
+      discoveredTermsUrl,
+      discoveredTermsLabel,
+      inlineTermsText,
+      extractedOffer,
+    };
+  } finally {
+    for (const item of suspendedClasses) {
+      item.el.classList?.add(item.cls);
+    }
+  }
 }

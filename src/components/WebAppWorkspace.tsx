@@ -35,6 +35,12 @@ export const WebAppWorkspace: React.FC = () => {
   const [actuaryReport, setActuaryReport] = useState<CloudContractActuaryReport>(currentSpec.seedActuary);
   const [activeTermsText, setActiveTermsText] = useState<string>(currentSpec.fullTermsText);
   const [activeOffer, setActiveOffer] = useState<OfferPricingContext>(currentSpec.offerContext);
+  const [reportBakedAddonPrice, setReportBakedAddonPrice] = useState<number>(
+    currentSpec.offerContext.precheckedAddonPrice,
+  );
+  const [addonUnitPrice, setAddonUnitPrice] = useState<number>(
+    currentSpec.offerContext.precheckedAddonPrice,
+  );
 
   const [isCustomAudit, setIsCustomAudit] = useState<boolean>(false);
   const [customBannerTitle, setCustomBannerTitle] = useState<string | null>(null);
@@ -67,6 +73,8 @@ export const WebAppWorkspace: React.FC = () => {
     setActuaryReport(spec.seedActuary);
     setActiveTermsText(spec.fullTermsText);
     setActiveOffer({ ...spec.offerContext });
+    setReportBakedAddonPrice(spec.offerContext.precheckedAddonPrice);
+    setAddonUnitPrice(spec.offerContext.precheckedAddonPrice);
     setAddonChecked(spec.checkboxDefaultChecked);
     setSafeExitChosen(false);
     setLiveError(null);
@@ -75,36 +83,17 @@ export const WebAppWorkspace: React.FC = () => {
 
   /**
    * Scans the REAL rendered Stage 1 checkout DOM container via `scanDecisionCluster`
-   * (synchronously sampling raw un-highlighted merchant CSS before restoring X-Ray rings).
+   * without any hardcoded specimen offer override.
    */
-  const captureLiveStage1DomCluster = (offerOverride: OfferPricingContext): ControlClusterSnapshot => {
+  const captureLiveStage1DomCluster = (): ControlClusterSnapshot => {
     const root = stage1OfferRootRef.current;
     if (root) {
-      const xrayClasses = ['xray-restored', 'xray-muted', 'xray-trap', 'xray-safe'];
-      const toggled: Array<{ el: HTMLElement; cls: string }> = [];
-      for (const cls of xrayClasses) {
-        root.querySelectorAll<HTMLElement>(`.${cls}`).forEach((el) => {
-          el.classList.remove(cls);
-          toggled.push({ el, cls });
-        });
-      }
-      try {
-        const liveDomCluster = scanDecisionCluster(root);
-        if (liveDomCluster.controls.length > 0) {
-          return {
-            ...liveDomCluster,
-            extractedOffer: offerOverride,
-          };
-        }
-      } finally {
-        for (const item of toggled) {
-          item.el.classList.add(item.cls);
-        }
+      const liveDomCluster = scanDecisionCluster(root);
+      if (liveDomCluster.controls.length > 0) {
+        return liveDomCluster;
       }
     }
-    const fallback = specimenToClusterSnapshot(currentSpec);
-    fallback.extractedOffer = offerOverride;
-    return fallback;
+    return specimenToClusterSnapshot(currentSpec);
   };
 
   const triggerLiveVerification = async (forceFreshCloud = false) => {
@@ -124,24 +113,34 @@ export const WebAppWorkspace: React.FC = () => {
             forceFreshCloud,
           });
           setActuaryReport(liveActuary);
+          setReportBakedAddonPrice(0);
         }
         return;
       }
 
-      const cluster = captureLiveStage1DomCluster(activeOffer);
+      const cluster = captureLiveStage1DomCluster();
+      const liveOffer = cluster.extractedOffer;
+      const liveTerms = cluster.inlineTermsText || activeTermsText;
       const [liveShield, liveActuary] = await Promise.all([
         webHybridClient.runEdgeUiShield(cluster, modePref),
         modePref === 'only_on_device'
           ? Promise.resolve(actuaryReport)
           : webHybridClient.runCloudContractActuary({
-              offer: activeOffer,
-              rawTermsText: activeTermsText,
+              offer: liveOffer,
+              rawTermsText: liveTerms,
               unassumedOffer: false,
               forceFreshCloud,
             }),
       ]);
+      setActiveOffer(liveOffer);
+      if (liveOffer.precheckedAddonPrice > 0) {
+        setAddonUnitPrice(liveOffer.precheckedAddonPrice);
+      }
       setShieldReport(liveShield);
-      setActuaryReport(liveActuary);
+      if (modePref !== 'only_on_device') {
+        setActuaryReport(liveActuary);
+        setReportBakedAddonPrice(liveOffer.precheckedAddonPrice);
+      }
     } catch (err: unknown) {
       setLiveError(String((err as Error)?.message ?? 'Live verification failed.'));
     } finally {
@@ -242,6 +241,8 @@ export const WebAppWorkspace: React.FC = () => {
               : scrubbedCombinedTerms.slice(0, 52),
       );
       setActiveOffer(customOffer);
+      setReportBakedAddonPrice(0);
+      setAddonUnitPrice(0);
       setShieldReport({
         controls: [],
         extractedOffer: {
@@ -268,7 +269,9 @@ export const WebAppWorkspace: React.FC = () => {
     }
   };
 
-  const addonRemovedSavings = !addonChecked && !isCustomAudit ? activeOffer.precheckedAddonPrice : 0;
+  const addonRemovedSavings = isCustomAudit
+    ? 0
+    : Number((reportBakedAddonPrice - (addonChecked ? addonUnitPrice : 0)).toFixed(2));
 
   const edgePillLabel = isCustomAudit
     ? xrayActive
@@ -493,7 +496,10 @@ export const WebAppWorkspace: React.FC = () => {
               </div>
             </div>
           ) : (
-            <div ref={stage1OfferRootRef}>
+            <div
+              ref={stage1OfferRootRef}
+              data-cs-transient-classes="xray-restored xray-muted xray-trap xray-safe"
+            >
               <div className="cs-stage-header">
                 <span className="cs-stage-kicker">
                   <span className="cs-step-badge">1</span>
@@ -591,7 +597,7 @@ export const WebAppWorkspace: React.FC = () => {
                     <span>
                       {addonChecked
                         ? checkboxVerdict.conciseCallout
-                        : `Saved ${activeOffer.currencySymbol}${activeOffer.precheckedAddonPrice} pre-selected trap`}
+                        : `Saved ${activeOffer.currencySymbol}${addonUnitPrice} pre-selected trap`}
                     </span>
                     {addonChecked && (
                       <button
@@ -626,6 +632,10 @@ export const WebAppWorkspace: React.FC = () => {
                     {safeExitChosen ? 'Safe $0 Exit Selected' : currentSpec.suppressedExitText}
                   </button>
                 )}
+              </div>
+
+              <div data-terms-body="true" hidden>
+                {activeTermsText}
               </div>
             </div>
           )}

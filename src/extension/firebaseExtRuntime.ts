@@ -16,6 +16,7 @@ import {
   type AppCheckToken,
 } from 'firebase/app-check';
 import { getAuth, signInAnonymously } from 'firebase/auth/web-extension';
+import { generateRuntimeUuid } from '../core/billingCliffEngine.ts';
 import { ClearSightHybridClient } from '../core/hybridAiClient.ts';
 
 interface ChromeStorageLocalLike {
@@ -53,7 +54,7 @@ async function resolveRuntimeDebugToken(): Promise<string | null> {
     const ls = globalThis.localStorage?.getItem('clearsight_appcheck_debug_token')?.trim();
     if (ls) {
       if (ls === 'true') {
-        const generated = crypto.randomUUID();
+        const generated = await generateRuntimeUuid();
         globalThis.localStorage?.setItem('clearsight_appcheck_debug_token', generated);
         return generated;
       }
@@ -69,7 +70,7 @@ async function resolveRuntimeDebugToken(): Promise<string | null> {
       const stored = await chromeGlobal.storage.local.get(['clearsight_appcheck_debug_token']);
       const val = stored?.clearsight_appcheck_debug_token;
       if (val === true || val === 'true') {
-        const generated = crypto.randomUUID();
+        const generated = await generateRuntimeUuid();
         await chromeGlobal.storage.local.set?.({ clearsight_appcheck_debug_token: generated });
         return generated;
       }

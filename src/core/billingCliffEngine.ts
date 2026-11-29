@@ -97,9 +97,9 @@ function resolveAnnualAddonMultiplier(
 function computeAdjustedSummaryAndRatio(
   report: CloudContractActuaryReport,
   adjustedAmbush: number,
-  safeSavings: number,
+  hasDelta: boolean,
 ): { adjustedJumpRatio: number; adjustedSummarySub: string } {
-  if (safeSavings <= 0 || adjustedAmbush === report.ambushLiabilityAmount) {
+  if (!hasDelta || adjustedAmbush === report.ambushLiabilityAmount) {
     return {
       adjustedJumpRatio: report.jumpRatio,
       adjustedSummarySub: report.ambushSummarySub,
@@ -118,7 +118,8 @@ function computeAdjustedSummaryAndRatio(
 
 /**
  * Computes exact adjusted cliff, max-exposure liabilities, and jump ratio when an optional
- * pre-checked add-on checkbox is deselected, binding annual deductions strictly to actual
+ * pre-checked add-on checkbox is deselected (`addonRemovedSavings > 0`) or re-selected on top of
+ * an unchecked baseline (`addonRemovedSavings < 0`), binding annual adjustments strictly to actual
  * add-on recurrence (`one_time`, `year`, `quarter`, `week`, `month`) or deferred `hours` windows.
  */
 export function computeAdjustedCliffMetrics(
@@ -131,8 +132,7 @@ export function computeAdjustedCliffMetrics(
   adjustedJumpRatio: number;
   adjustedSummarySub: string;
 } {
-  const safeSavings = Math.max(0, addonRemovedSavings);
-  if (safeSavings <= 0) {
+  if (!Number.isFinite(addonRemovedSavings) || Math.abs(addonRemovedSavings) < 1e-6) {
     return {
       adjustedAmbush: report.ambushLiabilityAmount,
       adjustedAnnual: report.annualMaxExposure,
@@ -141,6 +141,42 @@ export function computeAdjustedCliffMetrics(
     };
   }
 
+  if (addonRemovedSavings < 0) {
+    const addedCost = Number((-addonRemovedSavings).toFixed(2));
+    if (report.windowUnit === 'hours') {
+      const immediateAtCutoff = /\b(?:ambush|hour25)\w*\s*=\s*[^\n#+]*\+\s*(?:addon|sms)\b/i.test(
+        report.executedPythonScript,
+      );
+      const adjustedAmbush = Number(
+        (report.ambushLiabilityAmount + (immediateAtCutoff ? addedCost : 0)).toFixed(2),
+      );
+      const adjustedAnnual = Math.max(
+        adjustedAmbush,
+        Number((report.annualMaxExposure + addedCost).toFixed(2)),
+      );
+      const { adjustedJumpRatio, adjustedSummarySub } = computeAdjustedSummaryAndRatio(
+        report,
+        adjustedAmbush,
+        true,
+      );
+      return { adjustedAmbush, adjustedAnnual, adjustedJumpRatio, adjustedSummarySub };
+    }
+
+    const annualMultiplier = resolveAnnualAddonMultiplier(report, options);
+    const adjustedAmbush = Number((report.ambushLiabilityAmount + addedCost).toFixed(2));
+    const adjustedAnnual = Math.max(
+      adjustedAmbush,
+      Number((report.annualMaxExposure + addedCost * annualMultiplier).toFixed(2)),
+    );
+    const { adjustedJumpRatio, adjustedSummarySub } = computeAdjustedSummaryAndRatio(
+      report,
+      adjustedAmbush,
+      true,
+    );
+    return { adjustedAmbush, adjustedAnnual, adjustedJumpRatio, adjustedSummarySub };
+  }
+
+  const safeSavings = addonRemovedSavings;
   if (report.windowUnit === 'hours') {
     const deferredPortion = Math.max(
       0,
@@ -159,7 +195,7 @@ export function computeAdjustedCliffMetrics(
     const { adjustedJumpRatio, adjustedSummarySub } = computeAdjustedSummaryAndRatio(
       report,
       adjustedAmbush,
-      safeSavings,
+      true,
     );
     return { adjustedAmbush, adjustedAnnual, adjustedJumpRatio, adjustedSummarySub };
   }
@@ -176,7 +212,7 @@ export function computeAdjustedCliffMetrics(
   const { adjustedJumpRatio, adjustedSummarySub } = computeAdjustedSummaryAndRatio(
     report,
     adjustedAmbush,
-    safeSavings,
+    true,
   );
   return { adjustedAmbush, adjustedAnnual, adjustedJumpRatio, adjustedSummarySub };
 }
@@ -200,9 +236,51 @@ export function canonicalJson(value: unknown): string {
   );
 }
 
+interface NodeCryptoFallbackModule {
+  randomUUID?: () => string;
+  webcrypto?: Crypto;
+}
+
+let cachedNodeCryptoPromise: Promise<NodeCryptoFallbackModule> | null = null;
+
+function loadNodeCryptoFallback(): Promise<NodeCryptoFallbackModule> {
+  if (!cachedNodeCryptoPromise) {
+    const dynamicSpec = ['node', 'crypto'].join(':');
+    cachedNodeCryptoPromise = (
+      import(/* @vite-ignore */ dynamicSpec) as Promise<NodeCryptoFallbackModule>
+    ).catch((err: unknown) => {
+      cachedNodeCryptoPromise = null;
+      throw err;
+    });
+  }
+  return cachedNodeCryptoPromise;
+}
+
+async function resolveSubtleCrypto(): Promise<SubtleCrypto> {
+  if (globalThis.crypto?.subtle) {
+    return globalThis.crypto.subtle;
+  }
+  const mod = await loadNodeCryptoFallback();
+  if (mod.webcrypto?.subtle) {
+    return mod.webcrypto.subtle;
+  }
+  throw new Error('WebCrypto subtle engine unavailable.');
+}
+
+export async function generateRuntimeUuid(): Promise<string> {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  const mod = await loadNodeCryptoFallback();
+  if (typeof mod.randomUUID === 'function') return mod.randomUUID();
+  if (typeof mod.webcrypto?.randomUUID === 'function') return mod.webcrypto.randomUUID();
+  throw new Error('Secure randomUUID unavailable.');
+}
+
 export async function sha256Hex(input: string): Promise<string> {
   const bytes = new TextEncoder().encode(input);
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const subtle = await resolveSubtleCrypto();
+  const digest = await subtle.digest('SHA-256', bytes);
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');

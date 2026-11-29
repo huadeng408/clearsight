@@ -54,7 +54,7 @@ npm ci
 #    site and GitHub Release `clearsight-mv3-extension.zip` ship pre-bound to the production Firebase project):
 cp .env.example .env.local
 
-# 3. Run secret/hygiene guard, strict TypeScript check, 32 unit tests, Web build & MV3 Extension package
+# 3. Run secret/hygiene guard, strict TypeScript check, 35 unit tests, Web build & MV3 Extension package
 npm run ci
 ```
 

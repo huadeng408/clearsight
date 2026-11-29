@@ -52,20 +52,44 @@ export function passesLuhnCheck(digitsOnly: string): boolean {
   return sum % 10 === 0;
 }
 
-const EMAIL_ATOM_SRC = '[A-Za-z0-9%]{1,24}(?:\\r?\\n[ \\t]{0,6}[A-Za-z0-9%]{1,24})?';
+const EMAIL_ATOM_SRC = '[A-Za-z0-9%]{1,24}(?:\\r?\\n[ \\t]{0,6}[A-Za-z0-9%]{1,24}){0,3}';
+const EMAIL_GUARD_ATOM = '[A-Za-z0-9%]{1,48}';
+const EMAIL_GUARD_SEP =
+  '(?:[.+_-]+[ \\t]{0,3}|[ \\t]{1,3}[.+_-]+[ \\t]{0,3}|\\r?\\n[ \\t]{0,6}[.+_-]?[ \\t]{0,3})';
+const EMAIL_DOM_WRAP_GUARD = `(?!${EMAIL_GUARD_ATOM}(?:${EMAIL_GUARD_SEP}${EMAIL_GUARD_ATOM}){0,4}\\s{0,6}@)`;
+const EMAIL_DOM_LABEL_SRC = `[A-Za-z0-9-]{1,32}(?:\\r?\\n[ \\t]{0,6}${EMAIL_DOM_WRAP_GUARD}[A-Za-z0-9-]{1,32}){0,3}`;
+const EMAIL_LOCAL_SEP_SRC =
+  '(?:\\r?\\n[ \\t]{0,6}\\.[ \\t]{0,3}|\\.[ \\t]{0,3}\\r?\\n[ \\t]{0,6}|[.+_-]+|[ \\t]{1,3}\\.[ \\t]{0,3}|[ \\t]{1,3}[+_-]+[ \\t]{0,3}|[+_-]+[ \\t]{1,3})';
+const EMAIL_DOM_DOT_SRC =
+  '(?:\\.|[ \\t]{1,4}\\.[ \\t]{0,4}|[ \\t]{0,4}\\.[ \\t]{0,4}\\r?\\n[ \\t]{0,6}|\\r?\\n[ \\t]{0,6}\\.[ \\t]{0,4})';
+const EMAIL_TLD_SRC = `(?:[A-Za-z]{2,24}(?:\\r?\\n[ \\t]{0,6}${EMAIL_DOM_WRAP_GUARD}[A-Za-z]{1,16}){0,2}|[A-Za-z]\\r?\\n[ \\t]{0,6}[A-Za-z]{1,16}(?:\\r?\\n[ \\t]{0,6}${EMAIL_DOM_WRAP_GUARD}[A-Za-z]{1,12})?)`;
 const EMAIL_RE = new RegExp(
-  `(?<![$€£¥§A-Za-z0-9])${EMAIL_ATOM_SRC}(?:(?:[.+_-]+|\\s{1,3}\\.\\s{0,3}|\\s{0,3}[+_-]+\\s{0,3})${EMAIL_ATOM_SRC}){0,6}\\s{0,6}@\\s{0,6}[A-Za-z0-9]{1,32}(?:\\r?\\n[ \\t]{0,6}[A-Za-z0-9]{1,32})?(?:\\s{0,3}-\\s{0,3}[A-Za-z0-9]{1,63}){0,4}(?:(?:\\.[A-Za-z0-9-]{1,63}){0,8}\\.[A-Za-z]{2,24}|\\s{0,4}\\.\\s{0,4}[A-Za-z]{2,24})\\b`,
+  `(?<![$€£¥§A-Za-z0-9])${EMAIL_ATOM_SRC}(?:${EMAIL_LOCAL_SEP_SRC}${EMAIL_ATOM_SRC}){0,6}\\s{0,6}@\\s{0,6}[A-Za-z0-9]{1,32}(?:\\r?\\n[ \\t]{0,6}${EMAIL_DOM_WRAP_GUARD}[A-Za-z0-9]{1,32}){0,3}(?:\\s{0,3}-\\s{0,3}[A-Za-z0-9]{1,63}){0,4}(?:${EMAIL_DOM_DOT_SRC}${EMAIL_DOM_LABEL_SRC}){0,8}${EMAIL_DOM_DOT_SRC}${EMAIL_TLD_SRC}\\b(?!@)`,
   'g',
 );
-const SSN_RE = /(?<!\d)\d{3}\s{0,4}-\s{0,4}\d{2}\s{0,4}-\s{0,4}\d{4}(?!\d)/g;
+const D2_WRAP_SRC = '(?:\\d{2}|\\d[ \\t]{0,1}\\r?\\n[ \\t]{0,6}\\d)';
+const D3_WRAP_SRC =
+  '(?:\\d{3}|\\d[ \\t]{0,1}\\r?\\n[ \\t]{0,6}\\d{2}|\\d{2}[ \\t]{0,1}\\r?\\n[ \\t]{0,6}\\d)';
+const D4_WRAP_SRC =
+  '(?:\\d{4}|\\d[ \\t]{0,1}\\r?\\n[ \\t]{0,6}\\d{3}|\\d{2}[ \\t]{0,1}\\r?\\n[ \\t]{0,6}\\d{2}|\\d{3}[ \\t]{0,1}\\r?\\n[ \\t]{0,6}\\d)';
+const SSN_RE = new RegExp(
+  `(?<![$€£¥§\\d.])${D3_WRAP_SRC}\\s{0,4}-\\s{0,4}${D2_WRAP_SRC}\\s{0,4}-\\s{0,4}${D4_WRAP_SRC}(?!\\d)`,
+  'g',
+);
 const GB_CN_ID_STRICT_RE =
   /^[1-8]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]$/;
 const NUMERIC_CREDENTIAL_CLUSTER_RE =
   /(?<![$€£¥§\d.])\d(?:(?:[ \t-]{0,6}|[ \t-]{0,2}\r?\n[ \t]{0,16})\d){12,31}(?:(?:[ \t-]{0,2}|[ \t-]{0,2}\r?\n[ \t]{0,16})[Xx](?![0-9A-Za-z]))?(?!\d)/g;
-const MASKED_CARD_TAIL_RE =
-  /(?:••••|\*{4}|xxxx)[\s-]{0,6}(?:••••|\*{4}|xxxx)?[\s-]{0,6}(?:••••|\*{4}|xxxx)?[\s-]{0,6}\d{4}\b/gi;
-const PHONE_RE =
-  /(?:\+\d{1,3}(?:[ \t]{0,4}[.-][ \t]{0,4}(?:\r?\n[ \t]{0,6})?|[ \t]{0,4}\r?\n[ \t]{0,6}|[ \t]{1,6})?)?\(?\d{3}\)?(?:[ \t]{0,4}[.-][ \t]{0,4}(?:\r?\n[ \t]{0,6})?|[ \t]{0,4}\r?\n[ \t]{0,6}|[ \t]{1,6})\d{3}(?:[ \t]{0,4}[.-][ \t]{0,4}(?:\r?\n[ \t]{0,6})?|[ \t]{0,4}\r?\n[ \t]{0,6}|[ \t]{1,6})\d{4}\b/g;
+const MASKED_CARD_TAIL_RE = new RegExp(
+  `(?:••••|\\*{4}|xxxx)[\\s-]{0,6}(?:••••|\\*{4}|xxxx)?[\\s-]{0,6}(?:••••|\\*{4}|xxxx)?[\\s-]{0,6}${D4_WRAP_SRC}\\b(?!\\d)`,
+  'gi',
+);
+const PHONE_SEP_SRC =
+  '(?:[ \\t]{0,4}[.-][ \\t]{0,4}(?:\\r?\\n[ \\t]{0,6})?|[ \\t]{0,4}\\r?\\n[ \\t]{0,6}|[ \\t]{1,6})';
+const PHONE_RE = new RegExp(
+  `(?<![$€£¥§\\d])(?:\\+\\d{1,3}${PHONE_SEP_SRC}?)?(?:\\(${D3_WRAP_SRC}\\)|${D3_WRAP_SRC})${PHONE_SEP_SRC}${D3_WRAP_SRC}${PHONE_SEP_SRC}${D4_WRAP_SRC}\\b(?!\\d)`,
+  'g',
+);
 const SECRET_CONT_GUARD =
   '(?=[A-Za-z0-9_-]*(?:\\d|[a-z][A-Z]|[A-Z][a-z][A-Z]|[_-])|[A-Za-z0-9_-]{10,64})';
 const SECRET_KEY_RE = new RegExp(
@@ -260,65 +284,253 @@ function scanNumericClusterForCredentials(cluster: string): NumericSpanHit[] {
   return hits;
 }
 
+const KNOWN_WRAPPED_TLDS = new Set([
+  'com', 'org', 'net', 'edu', 'gov', 'mil', 'int', 'io', 'co', 'ai', 'app', 'dev',
+  'uk', 'us', 'ca', 'de', 'fr', 'jp', 'cn', 'au', 'eu', 'ch', 'nl', 'se', 'no',
+  'fi', 'dk', 'es', 'it', 'br', 'in', 'kr', 'sg', 'hk', 'tw', 'nz', 'ie', 'il',
+  'za', 'mx', 'ar', 'cl', 'pl', 'cz', 'at', 'be', 'pt', 'gr', 'ru', 'ua', 'tr',
+  'info', 'biz', 'name', 'pro', 'xyz', 'tech', 'online', 'site', 'store', 'cloud',
+  'digital', 'studio', 'agency', 'email', 'legal', 'law', 'lawyer', 'attorney',
+  'finance', 'capital', 'ventures', 'partners', 'solutions', 'services', 'consulting',
+  'health', 'clinic', 'dental', 'media', 'network', 'systems', 'company', 'support',
+  'center', 'group', 'team', 'work', 'world', 'global', 'today', 'live', 'life',
+  'news', 'press', 'blog', 'shop', 'market', 'club', 'design', 'space', 'academy',
+  'university', 'college', 'school', 'institute', 'foundation', 'software', 'security',
+]);
+
+const TLD_PROSE_NEXT_LINE_STOPWORDS = new Set([
+  'to', 'in', 'on', 'at', 'by', 'or', 'as', 'is', 'it', 'of', 'up', 'so', 'no',
+  'do', 'go', 'we', 'be', 'he', 'me', 'my', 'us', 'an', 'if', 'for', 'and', 'the',
+  'are', 'not', 'all', 'can', 'new', 'now', 'out', 'see', 'get', 'use', 'may',
+  'day', 'per', 'fee', 'end', 'active', 'clause', 'section', 'terms', 'notice',
+]);
+
+const EMAIL_HEADER_LABEL_ONLY_STOPLIST = new Set([
+  'email',
+  'e-mail',
+  'mailto',
+  'contact',
+  'reach',
+  'write',
+  'notify',
+  'attn',
+  'attention',
+  'dear',
+  'hello',
+  'signed',
+]);
+
+function trimEmailMatchProseTail(rawMatch: string): string | null {
+  const atIdx = rawMatch.indexOf('@');
+  if (atIdx < 0) return null;
+  const lastDotIdx = rawMatch.lastIndexOf('.');
+  if (lastDotIdx < atIdx) return null;
+  const rawAfterDot = rawMatch.slice(lastDotIdx + 1);
+  const dotGap = rawAfterDot.match(/^(?:[ \t]{0,4}(?:\r?\n[ \t]{0,6})?)/)?.[0] ?? '';
+  const prefixBeforeLastDot = rawMatch.slice(0, lastDotIdx).replace(/[ \t\r\n]+$/, '');
+  const prefixThroughDot = rawMatch.slice(0, lastDotIdx + 1 + dotGap.length);
+  const tldBody = rawAfterDot.slice(dotGap.length);
+  const parts = tldBody.split(/(\r?\n[ \t]*)/);
+
+  // Guard sentence-ending period followed by a newline prose heading (e.g. `alex@studio.org.\nSection 14.3`)
+  if (
+    dotGap.includes('\n') &&
+    prefixBeforeLastDot.indexOf('.', atIdx) > atIdx &&
+    (/^[A-Z][a-z]+$/.test(parts[0]) || TLD_PROSE_NEXT_LINE_STOPWORDS.has(parts[0].toLowerCase())) &&
+    !KNOWN_WRAPPED_TLDS.has(parts[0].toLowerCase())
+  ) {
+    return trimEmailMatchProseTail(prefixBeforeLastDot);
+  }
+
+  if (parts.length === 1) {
+    return /^[A-Za-z]{2,24}$/.test(parts[0]) ? prefixThroughDot + parts[0] : null;
+  }
+
+  for (let k = parts.length - 1; k >= 2; k -= 2) {
+    let joined = '';
+    for (let idx = 0; idx <= k; idx += 2) {
+      joined += parts[idx];
+    }
+    if (!/^[A-Za-z]{2,24}$/.test(joined)) continue;
+    const lowerJoined = joined.toLowerCase();
+    const secondLower = parts[2].toLowerCase();
+    const isSingleCharLeadTldWrap =
+      k === 2 && parts[0].length === 1 && (joined.length <= 6 || KNOWN_WRAPPED_TLDS.has(lowerJoined));
+    const isSingleCharTailTldWrap =
+      k === 2 &&
+      parts[0].length >= 2 &&
+      parts[2].length === 1 &&
+      parts[2] !== 'I' &&
+      secondLower !== 'a' &&
+      joined.length <= 10;
+    const isKnownMultiCharTldWrap =
+      !TLD_PROSE_NEXT_LINE_STOPWORDS.has(secondLower) && KNOWN_WRAPPED_TLDS.has(lowerJoined);
+    if (isSingleCharLeadTldWrap || isSingleCharTailTldWrap || isKnownMultiCharTldWrap) {
+      return prefixThroughDot + parts.slice(0, k + 1).join('');
+    }
+  }
+
+  return /^[A-Za-z]{2,24}$/.test(parts[0]) ? prefixThroughDot + parts[0] : null;
+}
+
+function splitEmailLeadProsePrefix(validEmail: string): { leadPrefix: string; coreEmail: string } {
+  const atIdx = validEmail.indexOf('@');
+  if (atIdx < 0) return { leadPrefix: '', coreEmail: validEmail };
+  const localPart = validEmail.slice(0, atIdx);
+  if (!localPart.includes('\n')) return { leadPrefix: '', coreEmail: validEmail };
+
+  const lineParts = localPart.split(/(\r?\n[ \t]*)/);
+  let cutAfterPartIdx = -1;
+  let p = 0;
+  while (p <= lineParts.length - 3) {
+    const rawSeg = lineParts[p].trim();
+    const lowerSeg = rawSeg.toLowerCase();
+    const nextLower = p + 2 <= lineParts.length - 3 ? lineParts[p + 2].trim().toLowerCase() : '';
+    const isFieldHeader = EMAIL_HEADER_LABEL_ONLY_STOPLIST.has(lowerSeg);
+    const isNumericBeforeHeader =
+      /^\d[\dXx-]*$/.test(rawSeg) && EMAIL_HEADER_LABEL_ONLY_STOPLIST.has(nextLower);
+    if (isFieldHeader || isNumericBeforeHeader) {
+      cutAfterPartIdx = p + 1;
+      p += 2;
+      continue;
+    }
+    break;
+  }
+
+  if (cutAfterPartIdx >= 1) {
+    const leadPrefix = lineParts.slice(0, cutAfterPartIdx + 1).join('');
+    const candidateCore = validEmail.slice(leadPrefix.length);
+    const coreAtIdx = candidateCore.indexOf('@');
+    const remainingLocal = coreAtIdx >= 0 ? candidateCore.slice(0, coreAtIdx).trim() : '';
+    if (/^[A-Za-z0-9]/.test(remainingLocal)) {
+      return { leadPrefix, coreEmail: candidateCore };
+    }
+  }
+  return { leadPrefix: '', coreEmail: validEmail };
+}
+
+function isValidPhoneMatch(rawMatch: string): boolean {
+  return /[()+.\- \t]/.test(rawMatch);
+}
+
 const INVISIBLE_OBFUSCATION_RE = /[\x00\u00AD\u200B-\u200D\u2060\uFEFF]/g;
+const HTML_INLINE_SENTINEL = '\uE000';
 
-export function scrubPersonalIdentifiers(rawText: string): ScrubbedTextResult {
-  const redactedSpans: string[] = [];
-  let text = rawText.replace(INVISIBLE_OBFUSCATION_RE, '');
+interface PiiRedactionInterval {
+  start: number;
+  end: number;
+  placeholder: string;
+  redactedSpan: string;
+}
 
-  const replaceAndRecord = (
-    re: RegExp,
-    placeholder: string,
-    validator?: (match: string) => boolean,
-  ) => {
-    text = text.replace(re, (match) => {
-      if (validator && !validator(match)) return match;
-      redactedSpans.push(match.trim());
-      return placeholder;
-    });
+function collectNonOverlappingPiiIntervals(cleanText: string): PiiRedactionInterval[] {
+  const intervals: PiiRedactionInterval[] = [];
+  let masked = cleanText;
+
+  const maskRange = (start: number, end: number) => {
+    if (end <= start) return;
+    masked = masked.slice(0, start) + '\uFFFD'.repeat(end - start) + masked.slice(end);
   };
 
-  text = text.replace(SECRET_KEY_RE, (match) => {
-    const trimmedKey = trimSecretMatchProseTail(match);
-    if (!isValidSecretKeyMatch(trimmedKey)) return match;
-    const tail = match.slice(trimmedKey.length);
-    redactedSpans.push(trimmedKey.trim());
-    return `[SECRET_REDACTED_ON_DEVICE]${tail}`;
-  });
+  SECRET_KEY_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = SECRET_KEY_RE.exec(masked)) !== null) {
+    const trimmedKey = trimSecretMatchProseTail(m[0]);
+    if (!isValidSecretKeyMatch(trimmedKey)) continue;
+    const start = m.index;
+    const end = start + trimmedKey.length;
+    intervals.push({
+      start,
+      end,
+      placeholder: '[SECRET_REDACTED_ON_DEVICE]',
+      redactedSpan: cleanText.slice(start, end).trim(),
+    });
+    maskRange(start, end);
+  }
 
-  text = text.replace(EMAIL_RE, (match) => {
-    const leadMatch = match.match(/^([A-Za-z]+)(\r?\n[ \t]*)/);
-    if (leadMatch && EMAIL_LEAD_STOPLIST.has(leadMatch[1].toLowerCase())) {
-      const actualEmail = match.slice(leadMatch[0].length);
-      redactedSpans.push(actualEmail.trim());
-      return `${leadMatch[0]}[EMAIL_REDACTED_ON_DEVICE]`;
+  EMAIL_RE.lastIndex = 0;
+  while ((m = EMAIL_RE.exec(masked)) !== null) {
+    const validEmail = trimEmailMatchProseTail(m[0]);
+    if (!validEmail) continue;
+    const { leadPrefix, coreEmail } = splitEmailLeadProsePrefix(validEmail);
+    const start = m.index + leadPrefix.length;
+    const end = start + coreEmail.length;
+    if (end <= start) continue;
+    intervals.push({
+      start,
+      end,
+      placeholder: '[EMAIL_REDACTED_ON_DEVICE]',
+      redactedSpan: cleanText.slice(start, end).trim(),
+    });
+    maskRange(start, end);
+    EMAIL_RE.lastIndex = end;
+  }
+
+  const scanSimpleRegex = (
+    re: RegExp,
+    placeholder: string,
+    validator?: (raw: string) => boolean,
+  ) => {
+    re.lastIndex = 0;
+    let hit: RegExpExecArray | null;
+    while ((hit = re.exec(masked)) !== null) {
+      if (validator && !validator(hit[0])) continue;
+      const start = hit.index;
+      const end = start + hit[0].length;
+      intervals.push({
+        start,
+        end,
+        placeholder,
+        redactedSpan: cleanText.slice(start, end).trim(),
+      });
+      maskRange(start, end);
     }
-    redactedSpans.push(match.trim());
-    return '[EMAIL_REDACTED_ON_DEVICE]';
-  });
+  };
 
-  replaceAndRecord(SSN_RE, '[ID_REDACTED_ON_DEVICE]');
-  replaceAndRecord(MASKED_CARD_TAIL_RE, '[CARD_REDACTED_ON_DEVICE]');
+  scanSimpleRegex(SSN_RE, '[ID_REDACTED_ON_DEVICE]');
+  scanSimpleRegex(MASKED_CARD_TAIL_RE, '[CARD_REDACTED_ON_DEVICE]');
 
-  text = text.replace(NUMERIC_CREDENTIAL_CLUSTER_RE, (cluster) => {
-    const hits = scanNumericClusterForCredentials(cluster);
-    if (hits.length === 0) return cluster;
-    let rebuilt = '';
-    let cursor = 0;
-    for (const hit of hits) {
-      rebuilt += cluster.slice(cursor, hit.start);
-      rebuilt += hit.kind === 'cn_id' ? '[ID_REDACTED_ON_DEVICE]' : '[CARD_REDACTED_ON_DEVICE]';
-      redactedSpans.push(hit.raw.trim());
-      cursor = hit.end;
+  NUMERIC_CREDENTIAL_CLUSTER_RE.lastIndex = 0;
+  while ((m = NUMERIC_CREDENTIAL_CLUSTER_RE.exec(masked)) !== null) {
+    const clusterHits = scanNumericClusterForCredentials(m[0]);
+    for (const ch of clusterHits) {
+      const start = m.index + ch.start;
+      const end = m.index + ch.end;
+      intervals.push({
+        start,
+        end,
+        placeholder: ch.kind === 'cn_id' ? '[ID_REDACTED_ON_DEVICE]' : '[CARD_REDACTED_ON_DEVICE]',
+        redactedSpan: cleanText.slice(start, end).trim(),
+      });
+      maskRange(start, end);
     }
-    rebuilt += cluster.slice(cursor);
-    return rebuilt;
-  });
+  }
 
-  replaceAndRecord(PHONE_RE, '[PHONE_REDACTED_ON_DEVICE]');
+  scanSimpleRegex(PHONE_RE, '[PHONE_REDACTED_ON_DEVICE]', isValidPhoneMatch);
 
+  intervals.sort((a, b) => a.start - b.start || b.end - a.end);
+  return intervals;
+}
+
+export function scrubPersonalIdentifiers(rawText: string): ScrubbedTextResult {
+  const cleanText = rawText.replace(INVISIBLE_OBFUSCATION_RE, '');
+  const intervals = collectNonOverlappingPiiIntervals(cleanText);
+  if (intervals.length === 0) {
+    return { sanitizedText: cleanText, redactedSpans: [], redactionCount: 0 };
+  }
+  const redactedSpans: string[] = [];
+  const out: string[] = [];
+  let cursor = 0;
+  for (const iv of intervals) {
+    if (iv.start < cursor) continue;
+    if (iv.start > cursor) out.push(cleanText.slice(cursor, iv.start));
+    out.push(iv.placeholder);
+    redactedSpans.push(iv.redactedSpan);
+    cursor = iv.end;
+  }
+  if (cursor < cleanText.length) out.push(cleanText.slice(cursor));
   return {
-    sanitizedText: text,
+    sanitizedText: out.join(''),
     redactedSpans,
     redactionCount: redactedSpans.length,
   };
@@ -520,33 +732,446 @@ export async function fetchAndScrubRemotePdfAirlock(
   };
 }
 
-function stripHtmlToPlainText(rawHtml: string): string {
-  return rawHtml
-    .replace(/<!--[\s\S]*?(?:-->|$)/g, ' ')
-    .replace(/<script\b[^<>]*>[\s\S]*?(?:<\/script\s*>|$)/gi, ' ')
-    .replace(/<style\b[^<>]*>[\s\S]*?(?:<\/style\s*>|$)/gi, ' ')
-    .replace(/<svg\b[^<>]*>[\s\S]*?(?:<\/svg\s*>|$)/gi, ' ')
-    .replace(/<noscript\b[^<>]*>[\s\S]*?(?:<\/noscript\s*>|$)/gi, ' ')
-    .replace(/<[^<>]+>/g, ' ')
-    .replace(/&#(?:x0+|0+);/gi, '')
-    .replace(/&#x([0-9a-f]{1,6});/gi, (m, hex: string) => {
-      const cp = parseInt(hex, 16);
-      return cp >= 0x20 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
-    })
-    .replace(/&#(\d{1,7});/g, (m, dec: string) => {
-      const cp = parseInt(dec, 10);
-      return cp >= 0x20 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
-    })
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&sect;/gi, '§')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&amp;/gi, '&')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 160000);
+const HTML_NAMED_ENTITY_MAP: Record<string, string> = {
+  nbsp: ' ',
+  nonbreakingspace: ' ',
+  ensp: ' ',
+  emsp: ' ',
+  thinsp: ' ',
+  hairsp: ' ',
+  tab: ' ',
+  newline: '\n',
+  sect: '§',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  amp: '&',
+  commat: '@',
+  period: '.',
+  colon: ':',
+  semi: ';',
+  percnt: '%',
+  equals: '=',
+  quest: '?',
+  plus: '+',
+  hyphen: '-',
+  dash: '-',
+  minus: '-',
+  ndash: '-',
+  mdash: '-',
+  horbar: '-',
+  lowbar: '_',
+  underbar: '_',
+  num: '#',
+  sol: '/',
+  bsol: '\\',
+  lpar: '(',
+  rpar: ')',
+  lsqb: '[',
+  rsqb: ']',
+  lcub: '{',
+  rcub: '}',
+  dollar: '$',
+  euro: '€',
+  pound: '£',
+  yen: '¥',
+  shy: '',
+  zerowidthspace: '',
+  negativeverythinspace: '',
+  negativethinspace: '',
+  negativemediumspace: '',
+  negativethickspace: '',
+  zwnj: '',
+  zwj: '',
+  lrm: '',
+  rlm: '',
+  wj: '',
+  wordjoiner: '',
+  nobreak: '',
+  af: '',
+  applyfunction: '',
+  ic: '',
+  invisiblecomma: '',
+  it: '',
+  invisibletimes: '',
+};
+
+const HTML_INLINE_JOIN_TAGS = new Set([
+  'wbr',
+  'span',
+  'b',
+  'i',
+  'em',
+  'strong',
+  'u',
+  's',
+  'strike',
+  'del',
+  'ins',
+  'small',
+  'big',
+  'mark',
+  'code',
+  'kbd',
+  'samp',
+  'var',
+  'tt',
+  'font',
+  'sub',
+  'sup',
+  'abbr',
+  'acronym',
+  'bdi',
+  'bdo',
+  'a',
+  'q',
+  'cite',
+  'dfn',
+  'time',
+  'data',
+  'label',
+  'ruby',
+  'rt',
+  'rp',
+  'nobr',
+]);
+
+const HTML_BLOCK_BREAK_TAGS = new Set([
+  'br',
+  'hr',
+  'p',
+  'div',
+  'li',
+  'tr',
+  'td',
+  'th',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'section',
+  'article',
+  'blockquote',
+  'pre',
+  'dt',
+  'dd',
+  'header',
+  'footer',
+  'nav',
+  'aside',
+  'main',
+  'table',
+  'thead',
+  'tbody',
+  'tfoot',
+  'ul',
+  'ol',
+  'dl',
+  'details',
+  'summary',
+  'figure',
+  'figcaption',
+  'fieldset',
+  'form',
+  'address',
+]);
+
+const HTML_IGNORED_SUBTREE_TAGS = new Set(['script', 'style', 'svg', 'noscript', 'template']);
+const HTML_ENTITY_SINGLE_PASS_RE = /&(?:#x([0-9a-fA-F]{1,6})|#(\d{1,7})|([A-Za-z][A-Za-z0-9]{1,23}));/g;
+
+function isAsciiAlphaCode(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+function isTagNameContinuationCode(c: number): boolean {
+  return isAsciiAlphaCode(c) || (c >= 48 && c <= 57) || c === 45 || c === 58;
+}
+
+function findHtmlTagCloseGt(html: string, startPos: number): number {
+  const n = html.length;
+  let quote = 0;
+  for (let j = startPos; j < n; j++) {
+    const ch = html.charCodeAt(j);
+    if (quote !== 0) {
+      if (ch === quote) quote = 0;
+    } else if (ch === 34 || ch === 39) {
+      quote = ch;
+    } else if (ch === 62) {
+      return j;
+    }
+  }
+  return -1;
+}
+
+function findIgnoredSubtreeEnd(html: string, tagName: string, afterOpenGt: number): number {
+  const n = html.length;
+  const tagLen = tagName.length;
+  for (let k = afterOpenGt; k + 2 + tagLen <= n; k++) {
+    if (html.charCodeAt(k) !== 60 || html.charCodeAt(k + 1) !== 47) continue;
+    let matchesName = true;
+    for (let m = 0; m < tagLen; m++) {
+      const c = html.charCodeAt(k + 2 + m) | 32;
+      if (c !== tagName.charCodeAt(m)) {
+        matchesName = false;
+        break;
+      }
+    }
+    if (!matchesName) continue;
+    const boundaryIdx = k + 2 + tagLen;
+    const bc = boundaryIdx < n ? html.charCodeAt(boundaryIdx) : 62;
+    if (bc !== 62 && bc !== 47 && bc !== 32 && bc !== 9 && bc !== 10 && bc !== 13 && bc !== 12) {
+      continue;
+    }
+    const closeGt = html.indexOf('>', boundaryIdx);
+    return closeGt >= 0 ? closeGt + 1 : n;
+  }
+  return n;
+}
+
+function normalizeAirlockMultiline(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t\f\v\u00A0]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Single-pass linear O(N) HTML state-machine stripper + single-pass HTML5 entity decoder.
+ * When `emitInlineSentinels` is true, non-`<wbr>` phrasing tags emit `\uE000` so dual-view
+ * interval-union scrubbing catches both interior tag-split tokens (`alex@<span>&#100;</span>io.org`)
+ * and adjacent sibling badges (`<span>alex@studio.org</span><span>2026</span>`).
+ */
+function stripHtmlToPlainText(rawHtml: string, emitInlineSentinels = false): string {
+  const sanitizedInput = rawHtml.includes(HTML_INLINE_SENTINEL)
+    ? rawHtml.replace(/\uE000/g, '')
+    : rawHtml;
+  const html =
+    sanitizedInput.length > 2_000_000 ? sanitizedInput.slice(0, 2_000_000) : sanitizedInput;
+  const n = html.length;
+  const out: string[] = [];
+  let textStart = 0;
+  let i = 0;
+
+  while (i < n) {
+    if (html.charCodeAt(i) !== 60) {
+      i++;
+      continue;
+    }
+
+    if (i + 1 >= n) {
+      i++;
+      break;
+    }
+
+    if (
+      i + 3 < n &&
+      html.charCodeAt(i + 1) === 33 &&
+      html.charCodeAt(i + 2) === 45 &&
+      html.charCodeAt(i + 3) === 45
+    ) {
+      if (i > textStart) out.push(html.slice(textStart, i));
+      const closeComment = html.indexOf('-->', i + 4);
+      i = closeComment >= 0 ? closeComment + 3 : n;
+      textStart = i;
+      continue;
+    }
+
+    if (i + 8 < n && html.slice(i, i + 9).toUpperCase() === '<![CDATA[') {
+      if (i > textStart) out.push(html.slice(textStart, i));
+      const closeCdata = html.indexOf(']]>', i + 9);
+      if (closeCdata >= 0) {
+        out.push(html.slice(i + 9, closeCdata));
+        i = closeCdata + 3;
+      } else {
+        out.push(html.slice(i + 9));
+        i = n;
+      }
+      textStart = i;
+      continue;
+    }
+
+    const c1 = html.charCodeAt(i + 1);
+    if ((c1 === 33 && i + 2 < n && isAsciiAlphaCode(html.charCodeAt(i + 2))) || c1 === 63) {
+      if (i > textStart) out.push(html.slice(textStart, i));
+      const closeDecl = findHtmlTagCloseGt(html, i + 2);
+      out.push(' ');
+      i = closeDecl >= 0 ? closeDecl + 1 : n;
+      textStart = i;
+      continue;
+    }
+
+    const isClosing = c1 === 47;
+    const nameStart = isClosing ? i + 2 : i + 1;
+    if (nameStart >= n || !isAsciiAlphaCode(html.charCodeAt(nameStart))) {
+      i++;
+      continue;
+    }
+
+    if (i > textStart) out.push(html.slice(textStart, i));
+
+    let nameEnd = nameStart + 1;
+    while (nameEnd < n && isTagNameContinuationCode(html.charCodeAt(nameEnd))) {
+      nameEnd++;
+    }
+    const tagName = html.slice(nameStart, nameEnd).toLowerCase();
+    const closeGt = findHtmlTagCloseGt(html, nameEnd);
+    if (closeGt < 0) {
+      i = n;
+      textStart = n;
+      break;
+    }
+
+    const isSelfClosing = html.charCodeAt(closeGt - 1) === 47;
+    if (!isClosing && HTML_IGNORED_SUBTREE_TAGS.has(tagName)) {
+      out.push(' ');
+      i =
+        tagName === 'svg' && isSelfClosing
+          ? closeGt + 1
+          : findIgnoredSubtreeEnd(html, tagName, closeGt + 1);
+      textStart = i;
+      continue;
+    }
+
+    if (tagName === 'wbr') {
+      // `<wbr>` is strictly zero-width word break opportunity
+    } else if (HTML_INLINE_JOIN_TAGS.has(tagName)) {
+      out.push(emitInlineSentinels ? HTML_INLINE_SENTINEL : ' ');
+    } else if (HTML_BLOCK_BREAK_TAGS.has(tagName)) {
+      out.push('\n');
+    } else {
+      out.push(' ');
+    }
+
+    i = closeGt + 1;
+    textStart = i;
+  }
+
+  if (n > textStart) {
+    out.push(html.slice(textStart, n));
+  }
+
+  const decoded = out.join('').replace(
+    HTML_ENTITY_SINGLE_PASS_RE,
+    (match, hex: string | undefined, dec: string | undefined, named: string | undefined) => {
+      if (hex !== undefined || dec !== undefined) {
+        const cp = hex !== undefined ? parseInt(hex, 16) : parseInt(dec!, 10);
+        if (cp === 0) return '';
+        if (cp === 9) return ' ';
+        if (cp === 10 || cp === 13) return '\n';
+        if (cp < 0x20) return '';
+        if ((cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) return '\uFFFD';
+        return String.fromCodePoint(cp);
+      }
+      if (named !== undefined) {
+        const key = named.toLowerCase();
+        return Object.prototype.hasOwnProperty.call(HTML_NAMED_ENTITY_MAP, key)
+          ? HTML_NAMED_ENTITY_MAP[key]
+          : match;
+      }
+      return match;
+    },
+  );
+
+  const normalized = normalizeAirlockMultiline(decoded.replace(INVISIBLE_OBFUSCATION_RE, ''));
+  if (!emitInlineSentinels) {
+    return normalized.slice(0, 180000);
+  }
+  return normalized
+    .replace(/\uE000+/g, HTML_INLINE_SENTINEL)
+    .replace(/([ \n])\uE000+|\uE000+([ \n])/g, '$1$2')
+    .replace(/^\uE000+|\uE000+$/g, '')
+    .slice(0, 180000);
+}
+
+function scrubHtmlDocumentToPlainText(rawHtml: string): ScrubbedTextResult {
+  const marked = stripHtmlToPlainText(rawHtml, true);
+  if (!marked.includes(HTML_INLINE_SENTINEL)) {
+    return scrubPersonalIdentifiers(marked);
+  }
+
+  const separated = marked.replace(/\uE000/g, ' ');
+  const sepIntervals = collectNonOverlappingPiiIntervals(separated);
+  const coveredBySep = new Uint8Array(marked.length);
+  for (const iv of sepIntervals) {
+    for (let k = iv.start; k < iv.end; k++) {
+      coveredBySep[k] = 1;
+    }
+  }
+
+  const joinedChars: string[] = [];
+  const joinedToMarked = new Int32Array(marked.length);
+  let jLen = 0;
+  for (let k = 0; k < marked.length; k++) {
+    if (marked.charCodeAt(k) !== 0xe000) {
+      joinedChars.push(marked[k]);
+      joinedToMarked[jLen++] = k;
+    }
+  }
+  const joined = joinedChars.join('');
+  const rawJoinIntervals = collectNonOverlappingPiiIntervals(joined);
+
+  const combined: PiiRedactionInterval[] = [...sepIntervals];
+  for (const jiv of rawJoinIntervals) {
+    if (jiv.end <= jiv.start) continue;
+    const mStart = joinedToMarked[jiv.start];
+    const mEnd = joinedToMarked[jiv.end - 1] + 1;
+    let hasUncoveredChar = false;
+    for (let k = mStart; k < mEnd; k++) {
+      if (marked.charCodeAt(k) !== 0xe000 && coveredBySep[k] === 0) {
+        hasUncoveredChar = true;
+        break;
+      }
+    }
+    if (hasUncoveredChar) {
+      combined.push({
+        start: mStart,
+        end: mEnd,
+        placeholder: jiv.placeholder,
+        redactedSpan: jiv.redactedSpan,
+      });
+    }
+  }
+
+  combined.sort((a, b) => a.start - b.start || b.end - a.end);
+  const merged: PiiRedactionInterval[] = [];
+  for (const iv of combined) {
+    const prev = merged[merged.length - 1];
+    if (!prev || iv.start >= prev.end) {
+      merged.push({ ...iv });
+    } else if (iv.end > prev.end) {
+      prev.end = iv.end;
+      prev.redactedSpan = marked
+        .slice(prev.start, prev.end)
+        .replace(/\uE000/g, '')
+        .trim();
+    }
+  }
+
+  const redactedSpans: string[] = [];
+  const out: string[] = [];
+  let cursor = 0;
+  for (const iv of merged) {
+    if (iv.start > cursor) {
+      out.push(marked.slice(cursor, iv.start).replace(/\uE000/g, ' '));
+    }
+    out.push(iv.placeholder);
+    redactedSpans.push(iv.redactedSpan);
+    cursor = iv.end;
+  }
+  if (cursor < marked.length) {
+    out.push(marked.slice(cursor).replace(/\uE000/g, ' '));
+  }
+
+  return {
+    sanitizedText: out.join(''),
+    redactedSpans,
+    redactionCount: redactedSpans.length,
+  };
 }
 
 const ALLOWED_SINGLE_OR_CJK_CHARSETS = new Set([
@@ -798,14 +1423,14 @@ export async function fetchAndScrubVerifiedExternalUrl(
     };
   }
 
-  const plain = stripHtmlToPlainText(fetched.decodedText);
-  const scrubbed = scrubPersonalIdentifiers(plain);
-  assertZeroPiiEgress(scrubbed.sanitizedText, [
+  const scrubbed = scrubHtmlDocumentToPlainText(fetched.decodedText);
+  const compactSanitized = scrubbed.sanitizedText.replace(/\s+/g, ' ').trim().slice(0, 160000);
+  assertZeroPiiEgress(compactSanitized, [
     ...fetched.urlScrub.redactedSpans,
     ...scrubbed.redactedSpans,
   ]);
   return {
-    scrubbedPlainText: scrubbed.sanitizedText,
+    scrubbedPlainText: compactSanitized,
     redactedSpans: scrubbed.redactedSpans,
     redactionCount: scrubbed.redactionCount,
     urlRedactedSpans: fetched.urlScrub.redactedSpans,
@@ -2271,11 +2896,12 @@ export function inspectAndScrubPdfPayload(pdfBase64NoPrefix: string): PdfAirlock
     );
   }
 
-  const combinedRawText = extractedSegments.join('\n').replace(/\s+/g, ' ').trim();
-  const scrubbed = scrubPersonalIdentifiers(combinedRawText);
+  const combinedMultilineText = normalizeAirlockMultiline(extractedSegments.join('\n'));
+  const scrubbed = scrubPersonalIdentifiers(combinedMultilineText);
+  const normalizedSanitized = scrubbed.sanitizedText.replace(/\s+/g, ' ').trim();
 
   const readableAlphaWords =
-    scrubbed.sanitizedText
+    normalizedSanitized
       .replace(/\[[A-Z_]+_REDACTED_ON_DEVICE\]/g, ' ')
       .match(/[A-Za-z]{3,}/g) ?? [];
   if (readableAlphaWords.length < 4) {
@@ -2284,10 +2910,10 @@ export function inspectAndScrubPdfPayload(pdfBase64NoPrefix: string): PdfAirlock
     );
   }
 
-  assertZeroPiiEgress(scrubbed.sanitizedText, scrubbed.redactedSpans);
+  assertZeroPiiEgress(normalizedSanitized, scrubbed.redactedSpans);
 
   return {
-    scrubbedExtractedText: scrubbed.sanitizedText.slice(0, 160000),
+    scrubbedExtractedText: normalizedSanitized.slice(0, 160000),
     redactedSpans: scrubbed.redactedSpans,
     redactionCount: scrubbed.redactionCount,
     decompressedStreamCount,
@@ -2321,7 +2947,20 @@ export function assertZeroPiiEgress(outboundPayloadText: string, knownPrivateSpa
       }
     }
 
-    for (const re of [EMAIL_RE, SSN_RE, PHONE_RE, MASKED_CARD_TAIL_RE]) {
+    for (const item of variant.match(EMAIL_RE) ?? []) {
+      const validEmail = trimEmailMatchProseTail(item);
+      if (validEmail) {
+        leaked.push(validEmail);
+      }
+    }
+
+    for (const item of variant.match(PHONE_RE) ?? []) {
+      if (isValidPhoneMatch(item)) {
+        leaked.push(item);
+      }
+    }
+
+    for (const re of [SSN_RE, MASKED_CARD_TAIL_RE]) {
       const matches = variant.match(re) ?? [];
       for (const item of matches) {
         leaked.push(item);

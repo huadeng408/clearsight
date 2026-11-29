@@ -598,3 +598,133 @@ test('Seam S3.4d: resolveActiveDecisionContainer rejects high-z/dialog cookie ba
   } as unknown as Document;
   assert.equal((resolveActiveDecisionContainer(airlineDoc) as unknown as MockEl)?.id, 'airline-card');
 });
+
+test('Seam S3.4e: Binds precheckedAddonPrice strictly to checked checkboxes (never buttons or unchecked boxes) and matches all 3 specimen composite hashes end-to-end via [data-terms-body]', async () => {
+  const { extractOfferPricingFromCopy } = await import('../src/core/domClusterResolver.ts');
+  const { SPECIMENS } = await import('../src/core/specimens.ts');
+  const { computeCompositeActuaryKey } = await import('../src/core/billingCliffEngine.ts');
+
+  // 1. Exact Red-Team Probe P3 (standalone copy with button +$38 and pre-selected checkbox +$19, AND bare CTA button with zero checkboxes)
+  const airlineSpec = SPECIMENS['airline-confirmshaming'];
+  const standaloneOffer = extractOfferPricingFromCopy(
+    [
+      airlineSpec.offerHeadline,
+      airlineSpec.offerLead,
+      airlineSpec.equalLeftText,
+      airlineSpec.equalRightText,
+      airlineSpec.checkboxRawText,
+    ].join(' | '),
+  );
+  assert.equal(standaloneOffer.precheckedAddonPrice, 19);
+  assert.equal(extractOfferPricingFromCopy('Protect My Trip (+$38)').precheckedAddonPrice, 0);
+  assert.equal(
+    extractOfferPricingFromCopy(
+      [airlineSpec.offerHeadline, airlineSpec.offerLead, airlineSpec.equalLeftText, airlineSpec.equalRightText].join(' | '),
+    ).precheckedAddonPrice,
+    0,
+  );
+  const resolverSrc = fs.readFileSync('src/core/domClusterResolver.ts', 'utf8');
+  assert.equal(resolverSrc.includes('xray-restored'), false);
+
+  // 2. Full DOM scan across all 3 SPECIMENS (with embedded [data-terms-body] and zero offerOverride!)
+  for (const [id, spec] of Object.entries(SPECIMENS)) {
+    const buildSpecimenDom = (checkboxChecked: boolean) => {
+      const actionChildren =
+        spec.layoutKind === 'single-gradient-cta'
+          ? [new MockEl({ tagName: 'button', text: spec.primaryCtaText ?? '', rect: { width: 320, height: 48 } })]
+          : [
+              new MockEl({
+                tagName: 'div',
+                rect: { width: 480, height: 50 },
+                children: [
+                  new MockEl({ tagName: 'button', text: spec.equalLeftText ?? '', rect: { width: 230, height: 48 } }),
+                  new MockEl({ tagName: 'button', text: spec.equalRightText ?? '', rect: { width: 230, height: 48 } }),
+                ],
+              }),
+            ];
+
+      const footerKids: MockEl[] = [
+        new MockEl({
+          tagName: 'button',
+          text: spec.termsLinkLabel,
+          attrs: { 'data-cs-ignore': 'true' },
+          rect: { width: 180, height: 32 },
+        }),
+      ];
+      if (spec.suppressedExitText) {
+        footerKids.push(
+          new MockEl({
+            tagName: 'button',
+            text: spec.suppressedExitText,
+            style: { opacity: '0.28' },
+            rect: { width: 160, height: 32 },
+          }),
+        );
+      }
+
+      const stage1Root = new MockEl({
+        tagName: 'div',
+        id: `stage1-${id}`,
+        rect: { width: 540, height: 420 },
+        children: [
+          new MockEl({ tagName: 'h2', text: spec.offerHeadline }),
+          new MockEl({ tagName: 'p', text: spec.offerLead }),
+          new MockEl({
+            tagName: 'input',
+            attrs: { type: 'text' },
+            trapValueRead: true,
+            rect: { width: 300, height: 38 },
+          }),
+          ...actionChildren,
+          new MockEl({
+            tagName: 'label',
+            children: [
+              new MockEl({
+                tagName: 'input',
+                attrs: { type: 'checkbox' },
+                checked: checkboxChecked,
+                rect: { width: 16, height: 16 },
+              }),
+              new MockEl({ tagName: 'span', text: spec.checkboxRawText }),
+            ],
+          }),
+          new MockEl({ tagName: 'div', rect: { width: 480, height: 36 }, children: footerKids }),
+          new MockEl({
+            tagName: 'div',
+            text: spec.fullTermsText,
+            attrs: { 'data-terms-body': 'true', hidden: 'true' },
+            style: { display: 'none' },
+            rect: { width: 0, height: 0 },
+          }),
+        ],
+      });
+      return stage1Root;
+    };
+
+    const checkedDom = buildSpecimenDom(true);
+    const checkedCluster = scanDecisionCluster(checkedDom as unknown as HTMLElement);
+    assert.deepEqual(
+      checkedCluster.extractedOffer,
+      spec.offerContext,
+      `Specimen ${id} DOM-extracted offer must equal spec.offerContext without offerOverride`,
+    );
+    assert.ok(checkedCluster.inlineTermsText && checkedCluster.inlineTermsText.length > 200);
+    const domCacheKey = await computeCompositeActuaryKey(
+      checkedCluster.inlineTermsText!,
+      checkedCluster.extractedOffer,
+    );
+    assert.equal(
+      domCacheKey,
+      spec.seedActuary.cacheKey,
+      `Specimen ${id} DOM-scanned composite key must match production Firestore cacheKey`,
+    );
+
+    const uncheckedDom = buildSpecimenDom(false);
+    const uncheckedCluster = scanDecisionCluster(uncheckedDom as unknown as HTMLElement);
+    assert.equal(
+      uncheckedCluster.extractedOffer.precheckedAddonPrice,
+      0,
+      `Unchecking checkbox on ${id} must set precheckedAddonPrice to 0`,
+    );
+  }
+});
