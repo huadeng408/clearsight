@@ -572,24 +572,42 @@ export function resolveActiveDecisionContainer(doc: Document = document): HTMLEl
  * and tags candidate elements with `data-cs-id` for surgical non-destructive highlighting.
  */
 export function scanDecisionCluster(container: HTMLElement): ControlClusterSnapshot {
-  const transientAttr = container.getAttribute?.('data-cs-transient-classes') ?? '';
-  const transientClasses = transientAttr
-    .split(/\s+/)
-    .map((t) => t.trim())
-    .filter((t) => /^[A-Za-z0-9_-]+$/.test(t));
-  const suspendedClasses: Array<{ el: HTMLElement; cls: string }> = [];
-  if (transientClasses.length > 0 && typeof container.querySelectorAll === 'function') {
-    for (const cls of transientClasses) {
-      container.querySelectorAll<HTMLElement>(`.${cls}`).forEach((el) => {
-        if (el.classList?.contains(cls)) {
-          el.classList.remove(cls);
-          suspendedClasses.push({ el, cls });
-        }
-      });
-    }
+  const rawTransientAttrs: string[] = [];
+  let anc: HTMLElement | null = container;
+  while (anc) {
+    const attrVal = anc.getAttribute?.('data-cs-transient-classes');
+    if (attrVal) rawTransientAttrs.push(attrVal);
+    anc = anc.parentElement;
   }
+  if (typeof container.querySelectorAll === 'function') {
+    container.querySelectorAll<HTMLElement>('[data-cs-transient-classes]').forEach((el) => {
+      if (el.closest?.('[data-cs-ignore="true"]')) return;
+      const attrVal = el.getAttribute?.('data-cs-transient-classes');
+      if (attrVal) rawTransientAttrs.push(attrVal);
+    });
+  }
+  const transientClasses = Array.from(
+    new Set(
+      rawTransientAttrs
+        .join(' ')
+        .split(/\s+/)
+        .map((t) => t.trim())
+        .filter((t) => /^[A-Za-z_][A-Za-z0-9_-]*$/.test(t)),
+    ),
+  );
+  const suspendedClasses: Array<{ el: HTMLElement; cls: string }> = [];
 
   try {
+    if (transientClasses.length > 0 && typeof container.querySelectorAll === 'function') {
+      for (const cls of transientClasses) {
+        container.querySelectorAll<HTMLElement>(`.${cls}`).forEach((el) => {
+          if (el.classList?.contains(cls)) {
+            el.classList.remove(cls);
+            suspendedClasses.push({ el, cls });
+          }
+        });
+      }
+    }
     const headingEl = Array.from(
       container.querySelectorAll<HTMLElement>('h1, h2, h3, [role="heading"]'),
     ).find((n) => isSelectableNodeInScope(n, container));

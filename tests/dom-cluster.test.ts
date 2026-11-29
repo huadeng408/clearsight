@@ -117,7 +117,8 @@ class MockEl {
     if (s === '[role="heading"]') return this.attrs.get('role') === 'heading';
     if (s === '[role="button"]') return this.attrs.get('role') === 'button';
     if (s === '[data-terms-body]') return this.attrs.has('data-terms-body');
-    if (s === '.fine-print-drawer') return (this.attrs.get('class') ?? '').includes('fine-print-drawer');
+    if (s === '[data-cs-transient-classes]') return this.attrs.has('data-cs-transient-classes');
+    if (s.startsWith('.')) return (this.attrs.get('class') ?? '').split(/\s+/).includes(s.slice(1));
     if (s === 'a[href]') return this.tagName === 'A' && Boolean(this.attrs.get('href'));
     if (s === 'input[type="checkbox"]')
       return this.tagName === 'INPUT' && this.attrs.get('type') === 'checkbox';
@@ -727,4 +728,48 @@ test('Seam S3.4e: Binds precheckedAddonPrice strictly to checked checkboxes (nev
       `Unchecking checkbox on ${id} must set precheckedAddonPrice to 0`,
     );
   }
+
+  // 3. Outer <section> container discovers descendant [data-cs-transient-classes] and restores classes in finally
+  const suppressedBtn = new MockEl({
+    tagName: 'button',
+    text: 'Free Basic Viewer ($0)',
+    attrs: { class: 'cs-suppressed-exit-btn xray-restored' },
+    style: { opacity: '1' },
+    rect: { width: 160, height: 32 },
+  });
+  let classSet = new Set(['cs-suppressed-exit-btn', 'xray-restored']);
+  let removedCount = 0;
+  (suppressedBtn as unknown as { classList: unknown }).classList = {
+    contains: (c: string) => classSet.has(c),
+    remove: (c: string) => {
+      classSet.delete(c);
+      removedCount++;
+      suppressedBtn.style.opacity = classSet.has('xray-restored') ? '1' : '0.28';
+      suppressedBtn.setAttribute('class', Array.from(classSet).join(' '));
+    },
+    add: (c: string) => {
+      classSet.add(c);
+      suppressedBtn.style.opacity = classSet.has('xray-restored') ? '1' : '0.28';
+      suppressedBtn.setAttribute('class', Array.from(classSet).join(' '));
+    },
+  };
+  const innerTransientDiv = new MockEl({
+    tagName: 'div',
+    attrs: { 'data-cs-transient-classes': '123invalid xray-restored xray-muted' },
+    children: [
+      new MockEl({ tagName: 'h2', text: 'Start All-Apps for $0.99' }),
+      new MockEl({ tagName: 'button', text: 'Start $0.99 Intro Trial', rect: { width: 320, height: 48 } }),
+      suppressedBtn,
+    ],
+  });
+  const outerSection = new MockEl({
+    tagName: 'section',
+    rect: { width: 560, height: 460 },
+    children: [innerTransientDiv],
+  });
+  const outerScan = scanDecisionCluster(outerSection as unknown as HTMLElement);
+  assert.equal(removedCount, 1);
+  assert.equal(outerScan.controls.some((c) => c.visuallySuppressed), true);
+  assert.equal(classSet.has('xray-restored'), true);
+  assert.equal(suppressedBtn.style.opacity, '1');
 });
