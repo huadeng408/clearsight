@@ -1471,3 +1471,59 @@ test('Seam S3.17: Scrubs cross-line Td PDF emails/cards/phones/SSNs, TLD/multi-l
     globalThis.fetch = prevFetch;
   }
 });
+
+test('Seam S3.18: Scrubs Best Buy cross-line hyphen/Unicode-dash phones without self-destructing, allows 250+500+1000 & total=250+500+1000 math, and scrubs raw percent-encoded PII', () => {
+  // 1. Cross-line newline BEFORE hyphen (`888\n-237-8289`, `1\n-\n888\n-\n237\n-\n8289`) in PDF stream & Unicode en-dash (`\u2013`) in text
+  const bestBuyPdfB64 = buildRealFlatePdfBase64(
+    [
+      'BT /F1 10 Tf',
+      '(Best Buy Membership Subscription Terms Section 4.1 automatic renewal at $179.99/yr.) Tj',
+      '0 -14 Td (Call Geek Squad at 1) Tj 0 -14 Td (- 888) Tj 0 -14 Td (- 237 - 8289 or 888) Tj 0 -14 Td (-237-8290.) Tj',
+      '0 -14 Td (Tier credit formula: total=250+500+1000 and 100+250+1500 bonus points.) Tj',
+      'ET',
+    ].join('\n'),
+  );
+
+  const audit = inspectAndScrubPdfPayload(bestBuyPdfB64);
+  assert.ok(audit.redactionCount >= 2);
+  assert.equal(audit.scrubbedExtractedText.includes('8289'), false);
+  assert.equal(audit.scrubbedExtractedText.includes('8290'), false);
+  assert.equal(audit.scrubbedExtractedText.includes('total=250+500+1000'), true);
+  assert.doesNotThrow(() => assertZeroPiiEgress(audit.scrubbedExtractedText, audit.redactedSpans));
+
+  const unicodeDashScrub = scrubPersonalIdentifiers(
+    'Support: 415\u2013890\u20132311 and SSN 123\u201345\u20136789.',
+  );
+  assert.equal(unicodeDashScrub.redactionCount, 2);
+  assert.equal(unicodeDashScrub.sanitizedText.includes('2311'), false);
+  assert.equal(unicodeDashScrub.sanitizedText.includes('6789'), false);
+  assert.doesNotThrow(() =>
+    assertZeroPiiEgress(unicodeDashScrub.sanitizedText, unicodeDashScrub.redactedSpans),
+  );
+
+  // 2. Arithmetic `+` / `-` / `(...)` in contracts or Python code MUST NOT trigger false-positive phone errors, while form-encoded card/phone leaks STILL fail closed
+  assert.doesNotThrow(() =>
+    assertZeroPiiEgress(
+      'Python sum: total=250+500+1000, tiers 250+500+1000, net 250 + 500 - 1000, and (250)+500+1000 apply.',
+    ),
+  );
+  assert.throws(
+    () => assertZeroPiiEgress('card=4532+%E2%80%8B0151+1283+0366'),
+    PiiAirlockEgressError,
+  );
+  assert.throws(
+    () => assertZeroPiiEgress('phone=415+890-2311'),
+    PiiAirlockEgressError,
+  );
+
+  // 3. Raw percent-encoded email & spaced/parenthesized phones in plain text are scrubbed cleanly so assertZeroPiiEgress passes
+  const pctScrub = scrubPersonalIdentifiers(
+    'Send notice to mailto:alex.rivera%40studio.org or Call 415 890%2D2311 or (415)%20890-2312 (50% early fee applies).',
+  );
+  assert.equal(pctScrub.redactionCount, 3);
+  assert.equal(pctScrub.sanitizedText.includes('alex.rivera'), false);
+  assert.equal(pctScrub.sanitizedText.includes('2311'), false);
+  assert.equal(pctScrub.sanitizedText.includes('2312'), false);
+  assert.equal(pctScrub.sanitizedText.includes('50% early fee'), true);
+  assert.doesNotThrow(() => assertZeroPiiEgress(pctScrub.sanitizedText, pctScrub.redactedSpans));
+});

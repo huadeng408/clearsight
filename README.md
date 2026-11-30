@@ -1,7 +1,8 @@
 # ClearSight — Hybrid AI Dark-Pattern & Fine-Print Cliff X-Ray
 
 **Live Web Application:** https://clearsight-hybrid-ai.web.app  
-**Chrome MV3 Extension Release:** [Download `clearsight-mv3-extension.zip` (v1.0.1)](https://github.com/huadeng408/clearsight/releases/tag/v1.0.1)  
+**Zero-Setup Judge Test Kit:** https://clearsight-hybrid-ai.web.app/judge-kit/  
+**Chrome MV3 Extension Release:** [Download `clearsight-mv3-extension.zip` (v1.0.2)](https://github.com/huadeng408/clearsight/releases/latest)  
 **Built for:** Google Firebase `#BuildHybridAI` Hackathon (`@firebase/ai` Hybrid Inference SDK + Cloud Gemini Python Sandbox)
 
 ---
@@ -54,14 +55,22 @@ npm ci
 #    site and GitHub Release `clearsight-mv3-extension.zip` ship pre-bound to the production Firebase project):
 cp .env.example .env.local
 
-# 3. Run secret/hygiene guard, strict TypeScript check, 35 unit tests, Web build & MV3 Extension package
+# 3. Run secret/hygiene guard, strict TypeScript check, 41 unit tests, Web build & MV3 Extension package
 npm run ci
 ```
 
 ### Load Chrome MV3 Extension Locally
 1. Download `clearsight-mv3-extension.zip` from [Releases](https://github.com/huadeng408/clearsight/releases/latest) (or run `npm run ci` to build `dist-ext/`).
 2. Open `chrome://extensions`, enable **Developer mode**, and click **Load unpacked** → select `dist-ext/`.
-3. Visit any subscription offer page and press `Alt+Shift+S` (or click the ClearSight toolbar icon) to open the Hybrid X-Ray Side Panel.
+3. Visit any subscription offer page — or open the hosted **[Zero-Setup Judge Kit](https://clearsight-hybrid-ai.web.app/judge-kit/)** (`teampulse_checkout.html`, `skyjet_checkout.html`, `checkout.html`) — and press `Alt+Shift+S` (or click the ClearSight toolbar icon) to open the Hybrid X-Ray Side Panel.
+
+## Demo Video Music Attribution
+
+```text
+"Limit 70" Kevin MacLeod (incompetech.com)
+Licensed under Creative Commons: By Attribution 4.0 License
+http://creativecommons.org/licenses/by/4.0/
+```
 
 ## License
 

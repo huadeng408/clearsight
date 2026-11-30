@@ -11,6 +11,7 @@ import type {
   OfferPricingContext,
   WindowUnit,
 } from './types.ts';
+import { scrubPersonalIdentifiers } from './piiAirlockGuard.ts';
 import {
   computeEffectiveControlContrast,
   isVisuallySuppressedControl,
@@ -22,6 +23,10 @@ const OFFER_SIGNAL_RE =
   /(\$|€|£|¥|\busd\b|\btrial\b|\bmonth\b|\byear\b|\bannual\b|\bsubscribe\b|\bcancel\b|\bfree\b|\bprotect\b)/i;
 const TERMS_LINK_RE =
   /\b(subscription|cancellation|billing|refund|renewal|tariff|terms|conditions|policy)\b/i;
+const FOOTER_CONTRACT_TERMS_RE =
+  /\b(subscription\s+terms|cancellation|billing\s+terms|refund\s+policy|renewal\s+terms|tariff|master\s+(?:subscription|services)\s+agreement|terms\s+of\s+(?:service|use|sale|purchase)|terms\s*(?:&|and)\s*conditions|\bmsa\b)\b/i;
+const FOOTER_NON_CONTRACT_NOISE_RE =
+  /\b(privacy|cookies?|gdpr|ccpa|security|accessibility|acceptable\s+use|dmca|trademark|copyright|careers|status)\b/i;
 const COOKIE_CONSENT_NOISE_RE =
   /\b(cookies?|gdpr|ccpa|consent\s+preferences|privacy\s+preferences|tracking\s+technologies)\b/i;
 const SUPPORT_CHAT_NOISE_RE =
@@ -144,17 +149,34 @@ function extractPublicTextWithoutPrivateDescendants(
   return normalizeExtractedText(chunks.join(preserveNewlines ? '\n' : ' '), preserveNewlines);
 }
 
+function safeSliceSanitizedLabel(raw: string, maxLen = 140): string {
+  const bounded = raw.slice(0, 2000);
+  const sanitized = scrubPersonalIdentifiers(bounded).sanitizedText;
+  if (sanitized.length <= maxLen) return sanitized;
+  const openBracket = sanitized.lastIndexOf('[', maxLen);
+  if (openBracket >= 0) {
+    const closeBracket = sanitized.indexOf(']', openBracket);
+    if (
+      closeBracket >= maxLen &&
+      /^\[\w+_REDACTED_ON_DEVICE\]$/.test(sanitized.slice(openBracket, closeBracket + 1))
+    ) {
+      return sanitized.slice(0, openBracket).trimEnd();
+    }
+  }
+  return sanitized.slice(0, maxLen).trimEnd();
+}
+
 function getCleanVisibleLabel(el: HTMLElement): string {
   if (isPrivateUserFieldNode(el)) return '';
   const aria = el.getAttribute('aria-label')?.trim();
   const txt = extractPublicTextWithoutPrivateDescendants(el);
   const chosen = txt || aria || el.getAttribute('title')?.trim() || '';
-  return chosen.slice(0, 140);
+  return safeSliceSanitizedLabel(chosen, 140);
 }
 
 function resolveCheckboxLabelText(el: HTMLElement, container: HTMLElement): string {
   const directAria = el.getAttribute('aria-label')?.trim();
-  if (directAria) return directAria.slice(0, 140);
+  if (directAria) return safeSliceSanitizedLabel(directAria, 140);
 
   const checkId = (el.id || el.getAttribute('id') || '').trim();
   if (checkId) {
@@ -256,9 +278,12 @@ export function extractOfferPricingFromCopy(
 
   let trialDuration = 0;
   let windowUnit: WindowUnit = 'days';
-  const dayMatch = clean.match(
-    /(\d{1,3})\s*[- ]?\s*day\s+(?:free\s+|intro(?:ductory)?\s+)?(?:trial|access|offer)/i,
-  );
+  const dayMatch =
+    clean.match(
+      /(\d{1,3})\s*[- ]?\s*day\s+(?:free\s+|intro(?:ductory)?\s+|workspace\s+)?(?:trial|access|offer|evaluation)/i,
+    ) ??
+    clean.match(/\b(?:free|trial)\s+for\s+(\d{1,3})\s+days?\b/i) ??
+    clean.match(/\b(\d{1,3})\s+days?\s+free\b/i);
   const hourMatch = clean.match(/(\d{1,2})\s*[- ]?\s*(?:hour|h)\s+(?:full[- ]refund|dot|free\s+cancel|window)/i);
   if (dayMatch) {
     trialDuration = Math.max(1, Number(dayMatch[1]));
@@ -268,43 +293,41 @@ export function extractOfferPricingFromCopy(
   }
 
   const parsePriceAmount = (raw: string): number => Number(raw.replace(/,/g, ''));
-  const currPrefix = '(?:(?:\\busd|\\bus)\\s*)?[$€£¥]\\s*';
+  const currPrefix = '(?:(?:\\busd|\\bus|\\beur|\\bgbp|\\bcad|\\baud|\\bjpy)\\s*)?[$€£¥]\\s*';
   const priceToken = '((?:\\d{1,3}(?:,\\d{3}){1,4}|\\d{1,9})(?:\\.\\d{1,2})?)(?!,\\d|\\.\\d|\\d)';
+  const currSuffix = '(?:\\s*(?:usd|us|eur|gbp|cad|aud|jpy)\\b)?';
+  const seatUnitOpt = '(?:(?:user|seat|member|license)\\s*(?:\\/\\s*|\\s+per\\s+))?';
+  const recurringCadenceTailSrc = `(?:(?:\\/\\s*|\\s+per\\s+)${seatUnitOpt}(mo(?:nth)?|yr|year|wk|week|qtr|quarter)|\\s+billed\\s+(monthly|annually|yearly|quarterly|weekly))\\b`;
 
   let recurringPrice = 0;
   let billingPeriod: BillingPeriod = 'month';
   const recMatch = clean.match(
-    new RegExp(
-      `${currPrefix}${priceToken}\\s*(?:\\/\\s*|\\s+per\\s+)(?:user\\/|seat\\/)?(mo(?:nth)?|yr|year|wk|week|qtr|quarter)\\b`,
-      'i',
-    ),
+    new RegExp(`${currPrefix}${priceToken}${currSuffix}\\s*${recurringCadenceTailSrc}`, 'i'),
   );
   if (recMatch) {
     recurringPrice = parsePriceAmount(recMatch[1]);
-    const unit = recMatch[2].toLowerCase();
-    billingPeriod = unit.startsWith('y')
-      ? 'year'
-      : unit.startsWith('q')
-        ? 'quarter'
-        : unit.startsWith('w')
-          ? 'week'
-          : 'month';
+    const unit = (recMatch[2] || recMatch[3] || 'month').toLowerCase();
+    billingPeriod =
+      unit.startsWith('y') || unit.startsWith('ann')
+        ? 'year'
+        : unit.startsWith('q')
+          ? 'quarter'
+          : unit.startsWith('w')
+            ? 'week'
+            : 'month';
   }
 
   let introPrice = 0;
   const introMatch = clean.match(
     new RegExp(
-      `(?:for\\s+|pay\\s+|charged\\s+|billed\\s+|intro(?:ductory)?[^$€£¥]{0,24}|start[^$€£¥]{0,36})${currPrefix}${priceToken}`,
+      `(?:for\\s+|pay\\s+|charged\\s+|billed\\s+|intro(?:ductory)?[^$€£¥]{0,24}|start[^$€£¥]{0,36})${currPrefix}${priceToken}${currSuffix}`,
       'i',
     ),
   );
   if (introMatch) {
     const parsedIntro = parsePriceAmount(introMatch[1]);
     const afterIntro = clean.slice((introMatch.index ?? 0) + introMatch[0].length);
-    const isRecurringToken =
-      /^\s*(?:\/\s*|\bper\s+)(?:user\/|seat\/)?(?:mo(?:nth)?|yr|year|wk|week|qtr|quarter)\b/i.test(
-        afterIntro,
-      );
+    const isRecurringToken = new RegExp(`^\\s*${recurringCadenceTailSrc}`, 'i').test(afterIntro);
     if (
       !isRecurringToken &&
       (recurringPrice === 0 ||
@@ -318,7 +341,7 @@ export function extractOfferPricingFromCopy(
   }
 
   let precheckedAddonPrice = 0;
-  const addonRe = new RegExp(`\\+\\s*${currPrefix}${priceToken}`, 'gi');
+  const addonRe = new RegExp(`\\+\\s*${currPrefix}${priceToken}${currSuffix}`, 'gi');
   if (options && options.checkedCheckboxCopy !== undefined) {
     const checkedClean = options.checkedCheckboxCopy.replace(/\s+/g, ' ');
     let mAddon: RegExpExecArray | null;
@@ -729,6 +752,45 @@ export function scanDecisionCluster(container: HTMLElement): ControlClusterSnaps
       .join(' | ');
 
     const extractedOffer = extractOfferPricingFromCopy(combinedPublicCopy, { checkedCheckboxCopy });
+    const hasContainerPricingCue =
+      extractedOffer.recurringPrice > 0 ||
+      extractedOffer.introPrice > 0 ||
+      extractedOffer.precheckedAddonPrice > 0 ||
+      /\b(trial|subscribe|subscription|billed)\b/i.test(combinedPublicCopy);
+
+    if (!discoveredTermsUrl && hasContainerPricingCue) {
+      const docRoot =
+        container.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+      if (docRoot && typeof docRoot.querySelectorAll === 'function') {
+        const footers = Array.from(
+          docRoot.querySelectorAll<HTMLElement>('footer, [role="contentinfo"]'),
+        );
+        for (const footerEl of footers) {
+          if (footerEl.closest?.('[data-cs-ignore="true"]')) continue;
+          const links =
+            typeof footerEl.querySelectorAll === 'function'
+              ? Array.from(footerEl.querySelectorAll<HTMLElement>('a[href]'))
+              : [];
+          for (const linkEl of links) {
+            if (isPrivateUserFieldNode(linkEl, footerEl)) continue;
+            const linkLabel = getCleanVisibleLabel(linkEl);
+            const hrefRaw = linkEl.getAttribute('href');
+            if (
+              linkLabel &&
+              hrefRaw &&
+              FOOTER_CONTRACT_TERMS_RE.test(linkLabel) &&
+              !FOOTER_NON_CONTRACT_NOISE_RE.test(linkLabel)
+            ) {
+              discoveredTermsUrl = (linkEl as HTMLAnchorElement).href || hrefRaw;
+              discoveredTermsLabel = linkLabel;
+              break;
+            }
+          }
+          if (discoveredTermsUrl) break;
+        }
+      }
+    }
+
     const hasOfferSignals =
       OFFER_SIGNAL_RE.test(combinedPublicCopy) &&
       (extractedOffer.recurringPrice > 0 || Boolean(inlineTermsText) || Boolean(discoveredTermsUrl));

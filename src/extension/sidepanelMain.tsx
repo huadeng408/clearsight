@@ -3,10 +3,12 @@ import { createRoot } from 'react-dom/client';
 import '../styles/design-system.css';
 import { extHybridClient } from './firebaseExtRuntime.ts';
 import { formatSidePanelStatus } from '../core/telemetryLabels.ts';
+import { PdfAirlockExtractionError, PiiAirlockEgressError } from '../core/piiAirlockGuard.ts';
 import type {
   CloudContractActuaryReport,
   EdgeShieldReport,
   HybridModePreference,
+  SidePanelActuaryState,
 } from '../core/types.ts';
 import { ExtensionSidePanel } from '../components/ExtensionSidePanel.tsx';
 import type {
@@ -21,6 +23,7 @@ const chromeApi = (globalThis as unknown as { chrome?: MinimalChromeGlobal }).ch
 const SidePanelBootstrap: React.FC = () => {
   const [shield, setShield] = useState<EdgeShieldReport | null>(null);
   const [actuary, setActuary] = useState<CloudContractActuaryReport | null>(null);
+  const [actuaryState, setActuaryState] = useState<SidePanelActuaryState>('idle');
   const [modePref, setModePref] = useState<HybridModePreference>('prefer_on_device');
   const [activeTabId, setActiveTabId] = useState<number | null>(null);
   const [statusText, setStatusText] = useState<string>('Scanning…');
@@ -30,15 +33,18 @@ const SidePanelBootstrap: React.FC = () => {
   const [safeExitTriggered, setSafeExitTriggered] = useState<boolean>(false);
 
   const lifecyclePortRef = useRef<MinimalChromePort | null>(null);
+  const scanSeqRef = useRef<number>(0);
   const modePrefRef = useRef<HybridModePreference>(modePref);
   modePrefRef.current = modePref;
 
   const resetToEmptyTabState = (status: string, reason: string) => {
+    scanSeqRef.current += 1;
     lifecyclePortRef.current?.disconnect?.();
     lifecyclePortRef.current = null;
     setActiveTabId(null);
     setShield(null);
     setActuary(null);
+    setActuaryState('idle');
     setSafeExitTriggered(false);
     setStatusText(status);
     setEmptyReason(reason);
@@ -50,11 +56,15 @@ const SidePanelBootstrap: React.FC = () => {
       return;
     }
 
+    const seq = ++scanSeqRef.current;
     setStatusText('Scanning…');
     setSafeExitTriggered(false);
+    setActuary(null);
+    setActuaryState(modeToUse === 'only_on_device' ? 'airgap_local_only' : 'idle');
 
     try {
       const tabs = await chromeApi.tabs.query({ active: true, currentWindow: true });
+      if (seq !== scanSeqRef.current) return;
       const tab = tabs[0];
       if (
         !tab?.id ||
@@ -86,6 +96,7 @@ const SidePanelBootstrap: React.FC = () => {
           });
         }
       }
+      if (seq !== scanSeqRef.current) return;
 
       if (!scanResp?.ok || scanResp.cluster.controls.length === 0) {
         resetToEmptyTabState('No Checkout', 'No subscription controls detected on this page.');
@@ -96,14 +107,27 @@ const SidePanelBootstrap: React.FC = () => {
       lifecyclePortRef.current = chromeApi.tabs.connect(tab.id, { name: 'clearsight-lifecycle' });
 
       const nextShield = await extHybridClient.runEdgeUiShield(scanResp.cluster, modeToUse);
-      setShield(nextShield);
-
+      if (seq !== scanSeqRef.current) return;
       let nextActuary: CloudContractActuaryReport | null = null;
-      if (modeToUse === 'prefer_on_device' && scanResp.cluster.hasOfferSignals) {
+      let nextActuaryState: SidePanelActuaryState =
+        modeToUse === 'only_on_device' ? 'airgap_local_only' : 'no_terms_detected';
+
+      if (modeToUse === 'only_on_device') {
+        setShield(nextShield);
+        setActuaryState('airgap_local_only');
+      } else if (!scanResp.cluster.hasOfferSignals) {
+        setShield(nextShield);
+        setActuaryState('no_terms_detected');
+      } else {
         let termsPlain = scanResp.cluster.inlineTermsText ?? '';
         const discoveredUrl = scanResp.cluster.discoveredTermsUrl;
         let fetchedRedactedSpans: string[] = [];
         let blockedByAirlock = false;
+
+        if (termsPlain || discoveredUrl) {
+          setActuaryState('auditing_terms');
+        }
+        setShield(nextShield);
 
         if (!termsPlain && discoveredUrl) {
           if (!chromeApi.runtime?.sendMessage) {
@@ -113,6 +137,7 @@ const SidePanelBootstrap: React.FC = () => {
               type: 'CLEARSIGHT_FETCH_TERMS_URL',
               url: discoveredUrl,
             });
+            if (seq !== scanSeqRef.current) return;
             if (fetched?.blockedByAirlock || !fetched?.ok) {
               blockedByAirlock = true;
             } else {
@@ -121,7 +146,12 @@ const SidePanelBootstrap: React.FC = () => {
             }
           }
         }
-        if (!blockedByAirlock && termsPlain) {
+
+        if (blockedByAirlock) {
+          nextActuaryState = 'airlock_blocked';
+        } else if (!termsPlain) {
+          nextActuaryState = 'no_terms_detected';
+        } else {
           try {
             const candidate = await extHybridClient.runCloudContractActuary({
               offer: scanResp.cluster.extractedOffer,
@@ -130,22 +160,39 @@ const SidePanelBootstrap: React.FC = () => {
               additionalRedactedSpans: fetchedRedactedSpans,
               unassumedOffer: scanResp.cluster.extractedOffer.recurringPrice <= 0,
             });
-            nextActuary = candidate.noContractFound ? null : candidate;
-          } catch {
+            if (seq !== scanSeqRef.current) return;
+            if (candidate.noContractFound || candidate.ambushLiabilityAmount <= 0) {
+              nextActuary = null;
+              nextActuaryState = 'verified_no_cliff';
+            } else {
+              nextActuary = candidate;
+              nextActuaryState = 'verified_cliff';
+            }
+          } catch (err: unknown) {
+            if (seq !== scanSeqRef.current) return;
             nextActuary = null;
+            nextActuaryState =
+              err instanceof PiiAirlockEgressError || err instanceof PdfAirlockExtractionError
+                ? 'airlock_blocked'
+                : 'actuary_unavailable';
           }
         }
       }
 
+      if (seq !== scanSeqRef.current) return;
       setActuary(nextActuary);
+      setActuaryState(nextActuaryState);
       await chromeApi.tabs.sendMessage(tab.id, {
         type: 'CLEARSIGHT_APPLY_SURGICAL_MARKERS',
         shield: nextShield,
         actuary: nextActuary,
       });
+      if (seq !== scanSeqRef.current) return;
       setStatusText(formatSidePanelStatus(nextShield.meta.inferenceSource));
     } catch {
-      resetToEmptyTabState('Restricted Tab', 'Unable to access controls on this tab.');
+      if (seq === scanSeqRef.current) {
+        resetToEmptyTabState('Restricted Tab', 'Unable to access controls on this tab.');
+      }
     }
   };
 
@@ -192,6 +239,7 @@ const SidePanelBootstrap: React.FC = () => {
     <ExtensionSidePanel
       shield={shield}
       actuary={actuary}
+      actuaryState={actuaryState}
       modePref={modePref}
       statusText={statusText}
       emptyReason={emptyReason}

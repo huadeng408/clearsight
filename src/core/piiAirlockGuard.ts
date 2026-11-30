@@ -73,7 +73,7 @@ const D3_WRAP_SRC =
 const D4_WRAP_SRC =
   '(?:\\d{4}|\\d[ \\t]{0,1}\\r?\\n[ \\t]{0,6}\\d{3}|\\d{2}[ \\t]{0,1}\\r?\\n[ \\t]{0,6}\\d{2}|\\d{3}[ \\t]{0,1}\\r?\\n[ \\t]{0,6}\\d)';
 const SSN_RE = new RegExp(
-  `(?<![$€£¥§\\d.])${D3_WRAP_SRC}\\s{0,4}-\\s{0,4}${D2_WRAP_SRC}\\s{0,4}-\\s{0,4}${D4_WRAP_SRC}(?!\\d)`,
+  `(?<![$€£¥§\\d.])${D3_WRAP_SRC}\\s{0,4}[-\\u2010-\\u2014]\\s{0,4}${D2_WRAP_SRC}\\s{0,4}[-\\u2010-\\u2014]\\s{0,4}${D4_WRAP_SRC}(?!\\d)`,
   'g',
 );
 const GB_CN_ID_STRICT_RE =
@@ -85,7 +85,7 @@ const MASKED_CARD_TAIL_RE = new RegExp(
   'gi',
 );
 const PHONE_SEP_SRC =
-  '(?:[ \\t]{0,4}[.-][ \\t]{0,4}(?:\\r?\\n[ \\t]{0,6})?|[ \\t]{0,4}\\r?\\n[ \\t]{0,6}|[ \\t]{1,6})';
+  '(?:[ \\t\\u00A0]{0,4}(?:\\r?\\n[ \\t\\u00A0]{0,6})?[-.\\u2010-\\u2014][ \\t\\u00A0]{0,4}(?:\\r?\\n[ \\t\\u00A0]{0,6})?|[ \\t\\u00A0]{0,4}\\r?\\n[ \\t\\u00A0]{0,6}|[ \\t\\u00A0]{1,6})';
 const PHONE_RE = new RegExp(
   `(?<![$€£¥§\\d])(?:\\+\\d{1,3}${PHONE_SEP_SRC}?)?(?:\\(${D3_WRAP_SRC}\\)|${D3_WRAP_SRC})${PHONE_SEP_SRC}${D3_WRAP_SRC}${PHONE_SEP_SRC}${D4_WRAP_SRC}\\b(?!\\d)`,
   'g',
@@ -410,7 +410,7 @@ function splitEmailLeadProsePrefix(validEmail: string): { leadPrefix: string; co
 }
 
 function isValidPhoneMatch(rawMatch: string): boolean {
-  return /[()+.\- \t]/.test(rawMatch);
+  return /[()+.\-\u2010-\u2014 \t\r\n\u00A0]/.test(rawMatch);
 }
 
 const INVISIBLE_OBFUSCATION_RE = /[\x00\u00AD\u200B-\u200D\u2060\uFEFF]/g;
@@ -512,8 +512,7 @@ function collectNonOverlappingPiiIntervals(cleanText: string): PiiRedactionInter
   return intervals;
 }
 
-export function scrubPersonalIdentifiers(rawText: string): ScrubbedTextResult {
-  const cleanText = rawText.replace(INVISIBLE_OBFUSCATION_RE, '');
+function scrubSinglePassIntervals(cleanText: string): ScrubbedTextResult {
   const intervals = collectNonOverlappingPiiIntervals(cleanText);
   if (intervals.length === 0) {
     return { sanitizedText: cleanText, redactedSpans: [], redactionCount: 0 };
@@ -533,6 +532,26 @@ export function scrubPersonalIdentifiers(rawText: string): ScrubbedTextResult {
     sanitizedText: out.join(''),
     redactedSpans,
     redactionCount: redactedSpans.length,
+  };
+}
+
+export function scrubPersonalIdentifiers(rawText: string): ScrubbedTextResult {
+  const cleanText = rawText.replace(INVISIBLE_OBFUSCATION_RE, '');
+  const pass1 = scrubSinglePassIntervals(cleanText);
+  if (!/%[0-9A-Fa-f]{2}/.test(pass1.sanitizedText)) {
+    return pass1;
+  }
+
+  const fullDecoded = percentDecodeMultiPass(pass1.sanitizedText).replace(INVISIBLE_OBFUSCATION_RE, '');
+  const pass2 = scrubSinglePassIntervals(fullDecoded);
+  if (pass2.redactionCount === 0) {
+    return pass1;
+  }
+  const allSpans = [...pass1.redactedSpans, ...pass2.redactedSpans];
+  return {
+    sanitizedText: pass2.sanitizedText,
+    redactedSpans: allSpans,
+    redactionCount: allSpans.length,
   };
 }
 
@@ -2898,7 +2917,10 @@ export function inspectAndScrubPdfPayload(pdfBase64NoPrefix: string): PdfAirlock
 
   const combinedMultilineText = normalizeAirlockMultiline(extractedSegments.join('\n'));
   const scrubbed = scrubPersonalIdentifiers(combinedMultilineText);
-  const normalizedSanitized = scrubbed.sanitizedText.replace(/\s+/g, ' ').trim();
+  const collapsedOnce = scrubbed.sanitizedText.replace(/\s+/g, ' ').trim();
+  const postCollapseScrub = scrubPersonalIdentifiers(collapsedOnce);
+  const normalizedSanitized = postCollapseScrub.sanitizedText;
+  const combinedPdfSpans = [...scrubbed.redactedSpans, ...postCollapseScrub.redactedSpans];
 
   const readableAlphaWords =
     normalizedSanitized
@@ -2910,12 +2932,12 @@ export function inspectAndScrubPdfPayload(pdfBase64NoPrefix: string): PdfAirlock
     );
   }
 
-  assertZeroPiiEgress(normalizedSanitized, scrubbed.redactedSpans);
+  assertZeroPiiEgress(normalizedSanitized, combinedPdfSpans);
 
   return {
     scrubbedExtractedText: normalizedSanitized.slice(0, 160000),
-    redactedSpans: scrubbed.redactedSpans,
-    redactionCount: scrubbed.redactionCount,
+    redactedSpans: combinedPdfSpans,
+    redactionCount: combinedPdfSpans.length,
     decompressedStreamCount,
   };
 }
@@ -2926,14 +2948,23 @@ export function assertZeroPiiEgress(outboundPayloadText: string, knownPrivateSpa
     leaked.push('NUL_BYTE_OBFUSCATION');
   }
   const decodedPercent = percentDecodeMultiPass(outboundPayloadText);
-  const decodedPlus = decodedPercent.replace(/\+/g, ' ');
+  const decodedPlus = decodedPercent.includes('+')
+    ? decodedPercent.replace(/\S+/g, (tok) =>
+        tok.includes('+') && /[=:?&%/]/.test(tok) ? tok.replace(/\+/g, ' ') : tok,
+      )
+    : decodedPercent;
   const strippedPercent = decodedPercent.replace(INVISIBLE_OBFUSCATION_RE, '');
   const strippedPlus = decodedPlus.replace(INVISIBLE_OBFUSCATION_RE, '');
+  const plusReplacedSet = new Set<string>();
+  if (decodedPlus !== decodedPercent) plusReplacedSet.add(decodedPlus);
+  if (strippedPlus !== strippedPercent) plusReplacedSet.add(strippedPlus);
   const variants = Array.from(
     new Set([outboundPayloadText, decodedPercent, decodedPlus, strippedPercent, strippedPlus]),
   );
 
   for (const variant of variants) {
+    const isPlusVariant = plusReplacedSet.has(variant);
+    const plusSource = variant === strippedPlus ? strippedPercent : decodedPercent;
     const normalizedOut = variant.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ');
     for (const span of knownPrivateSpans) {
       const clean = span
@@ -2954,10 +2985,24 @@ export function assertZeroPiiEgress(outboundPayloadText: string, knownPrivateSpa
       }
     }
 
-    for (const item of variant.match(PHONE_RE) ?? []) {
-      if (isValidPhoneMatch(item)) {
-        leaked.push(item);
+    PHONE_RE.lastIndex = 0;
+    let phoneHit: RegExpExecArray | null;
+    while ((phoneHit = PHONE_RE.exec(variant)) !== null) {
+      const item = phoneHit[0];
+      if (!isValidPhoneMatch(item)) continue;
+      if (isPlusVariant) {
+        const origSlice = plusSource.slice(phoneHit.index, phoneHit.index + item.length);
+        const beforeCtx = plusSource.slice(Math.max(0, phoneHit.index - 24), phoneHit.index);
+        const hasPhonePunct = /[().\-\u2010-\u2014]/.test(origSlice) || origSlice.trimStart().startsWith('+');
+        const hasPhoneFieldCue = /(?:phone|tel|mobile|cell|sms|fax|call|contact)\s*[:=]\s*$/i.test(
+          beforeCtx,
+        );
+        // Do not misclassify bare arithmetic sums like `250+500+1000` or `total=250+500+1000` as phone numbers
+        if (origSlice.includes('+') && !hasPhonePunct && !hasPhoneFieldCue) {
+          continue;
+        }
       }
+      leaked.push(item);
     }
 
     for (const re of [SSN_RE, MASKED_CARD_TAIL_RE]) {

@@ -773,3 +773,92 @@ test('Seam S3.4e: Binds precheckedAddonPrice strictly to checked checkboxes (nev
   assert.equal(classSet.has('xray-restored'), true);
   assert.equal(suppressedBtn.style.opacity, '1');
 });
+
+test('Seam S3.4f: Scrubs trailing button/checkbox PII BEFORE 140-char truncation, extracts "$15 USD / user / mo" pricing, and discovers footer contract terms without Privacy Policy false positives', async () => {
+  const { extractOfferPricingFromCopy } = await import('../src/core/domClusterResolver.ts');
+
+  // 1. Post-amount currency codes & dual-per SaaS cadence ("$15 USD / user / mo", "$29 CAD per user per month", "$180 billed annually")
+  const dropboxOffer = extractOfferPricingFromCopy(
+    'Try Dropbox Sign free for 30 days, then $15 USD / user / mo',
+  );
+  assert.equal(dropboxOffer.trialDuration, 30);
+  assert.equal(dropboxOffer.recurringPrice, 15);
+  assert.equal(dropboxOffer.billingPeriod, 'month');
+
+  const dualPerOffer = extractOfferPricingFromCopy(
+    'Start 14-day trial for $1 USD today, then $29 CAD per user per month +$9 USD/mo add-on',
+    { checkedCheckboxCopy: 'Include +$9 USD/mo add-on' },
+  );
+  assert.equal(dualPerOffer.introPrice, 1);
+  assert.equal(dualPerOffer.recurringPrice, 29);
+  assert.equal(dualPerOffer.precheckedAddonPrice, 9);
+
+  const billedAnnually = extractOfferPricingFromCopy('Start free trial, then $180 USD billed annually');
+  assert.equal(billedAnnually.recurringPrice, 180);
+  assert.equal(billedAnnually.billingPeriod, 'year');
+
+  // 2. Pre-truncation PII safety: email spanning across index 140 MUST be scrubbed whole (zero "alex.river" prefix leak!)
+  const pad128 = 'Continue with workspace subscription and confirm instant receipt delivery to primary billing account holder '.padEnd(
+    128,
+    'x',
+  );
+  const longPiiButton = new MockEl({
+    tagName: 'button',
+    text: `${pad128} alex.rivera@studio.org`,
+    rect: { width: 360, height: 48 },
+  });
+  const longAriaCheck = new MockEl({
+    tagName: 'input',
+    attrs: {
+      type: 'checkbox',
+      'aria-label': `${pad128} jane.doe@company.com`,
+    },
+    checked: true,
+    rect: { width: 16, height: 16 },
+  });
+
+  // 3. Footer contractual terms link discovery: ignores Privacy/Cookie Policy, keeps controls clean, discovers Subscription Terms
+  const globalFooter = new MockEl({
+    tagName: 'footer',
+    children: [
+      new MockEl({ tagName: 'a', text: 'Privacy Policy', attrs: { href: 'https://vendor.example/privacy' } }),
+      new MockEl({ tagName: 'a', text: 'Cookie Policy', attrs: { href: 'https://vendor.example/cookies' } }),
+      new MockEl({
+        tagName: 'a',
+        text: 'Master Subscription Terms',
+        attrs: { href: 'https://vendor.example/legal/subscription-terms' },
+      }),
+    ],
+  });
+
+  const checkoutSection = new MockEl({
+    tagName: 'section',
+    rect: { width: 520, height: 380 },
+    children: [
+      new MockEl({ tagName: 'h2', text: 'Try Dropbox Sign free for 30 days' }),
+      new MockEl({ tagName: 'p', text: 'Then $15 USD / user / mo billed annually.' }),
+      longPiiButton,
+      longAriaCheck,
+    ],
+  });
+
+  const body = new MockEl({
+    tagName: 'body',
+    rect: { width: 1280, height: 900 },
+    children: [checkoutSection, globalFooter],
+  });
+  const fakeDoc = {
+    body,
+    defaultView: { getComputedStyle: (el: MockEl) => el.style },
+    querySelectorAll: (sel: string) => body.querySelectorAll(sel),
+  } as unknown as Document;
+  checkoutSection.ownerDocument = fakeDoc;
+
+  const snap = scanDecisionCluster(checkoutSection as unknown as HTMLElement);
+  const dump = JSON.stringify(snap.controls);
+  assert.equal(dump.includes('alex.river'), false, `Leaked truncated email prefix in button: ${dump}`);
+  assert.equal(dump.includes('jane.d'), false, `Leaked truncated email prefix in checkbox aria-label: ${dump}`);
+  assert.equal(snap.controls.length, 2, 'Footer links must NOT pollute interactive controls');
+  assert.equal(snap.discoveredTermsUrl, 'https://vendor.example/legal/subscription-terms');
+  assert.equal(snap.extractedOffer.recurringPrice, 15);
+});

@@ -2,7 +2,21 @@
  * Shared honest telemetry formatting helpers (SPEC-CLEARSIGHT-V2 §1.1 & §5.1).
  * Centralizes `VerifiedInferenceSource` display copy across Web Workspace, Proof Modal, and MV3 Side Panel.
  */
-import type { HybridModePreference, VerifiedInferenceSource } from './types.ts';
+import type { DarkPatternCategory, HybridModePreference, VerifiedInferenceSource } from './types.ts';
+
+const ZERO_PRICE_LOCK_COPY_RE =
+  /\b(?:locks|commits\s+to)\s+(?:(?:usd|us|eur|gbp|cad|aud|jpy)\s*)?[$€£¥]?\s*0(?:\.0+)?(?:\s*(?:\/\s*\w+|\bper\s+\w+|\bcontract|\bplan))?/i;
+
+export function sanitizeLockZeroCallout(
+  rawText: string,
+  category: DarkPatternCategory,
+  fallbackText: string,
+): string {
+  if (category === 'BUNDLED_CONTRACT_LOCK' && ZERO_PRICE_LOCK_COPY_RE.test(rawText)) {
+    return fallbackText;
+  }
+  return rawText;
+}
 
 export function formatStage1EnginePill(params: {
   xrayActive: boolean;

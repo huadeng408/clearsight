@@ -31,6 +31,8 @@ import {
   assertZeroPiiEgress,
   fetchAndScrubVerifiedExternalUrl,
   inspectAndScrubPdfPayload,
+  PdfAirlockExtractionError,
+  PiiAirlockEgressError,
   scrubPersonalIdentifiers,
 } from './piiAirlockGuard.ts';
 import {
@@ -41,6 +43,7 @@ import {
   type RawCandidatePart,
 } from './billingCliffEngine.ts';
 import { FirestoreActuaryRepository, type AuthUidProvider } from './firestoreActuaryRepo.ts';
+import { sanitizeLockZeroCallout } from './telemetryLabels.ts';
 import { hasEqualSizeConfirmshamingGeometry } from './wcagSalienceEngine.ts';
 
 const EDGE_SHIELD_SYSTEM_PROMPT = [
@@ -53,7 +56,7 @@ const EDGE_SHIELD_SYSTEM_PROMPT = [
   ' - BUNDLED_CONTRACT_LOCK: button committing to recurring/annual contract; set isRecommendedSafeExit=false.',
   ' - HIDDEN_FREE_EXIT: low-visibility free/basic continue option; set isRecommendedSafeExit=true.',
   ' - BENIGN: normal transparent control.',
-  '3. Write conciseCallout in <=9 plain English words, and populate extractedOffer from visible public prices.',
+  '3. Write conciseCallout in <=9 plain English words (never write "$0/month" for paid locks), and populate extractedOffer {currencySymbol, advertisedClaimPrice, advertisedWindowLabel, recurringPrice, billingPeriod, precheckedAddonPrice, seats} from visible public prices.',
 ].join('\n');
 
 const VALID_CATEGORIES = new Set<DarkPatternCategory>([
@@ -73,6 +76,7 @@ const PLAIN_EDGE_JSON_SCHEMA = {
   properties: {
     controls: {
       type: 'array',
+      minItems: 1,
       items: {
         type: 'object',
         additionalProperties: false,
@@ -161,13 +165,24 @@ function parseAndValidateEdgeJson(
   for (const item of root.controls) {
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
-    const cat = String(rec.category ?? 'BENIGN') as DarkPatternCategory;
+    const catRaw = String(rec.category ?? 'BENIGN') as DarkPatternCategory;
+    const category: DarkPatternCategory = VALID_CATEGORIES.has(catRaw) ? catRaw : 'BENIGN';
+    const rawChosen = String(rec.ifChosenConsequence ?? '').slice(0, 120);
+    const rawCallout = String(rec.conciseCallout ?? 'Reviewed control').slice(0, 90);
     controls.push({
       controlId: String(rec.controlId ?? ''),
-      ifChosenConsequence: String(rec.ifChosenConsequence ?? '').slice(0, 120),
+      ifChosenConsequence: sanitizeLockZeroCallout(
+        rawChosen,
+        category,
+        'Commits to recurring plan (check terms)',
+      ),
       ifSkippedConsequence: String(rec.ifSkippedConsequence ?? '').slice(0, 120),
-      category: VALID_CATEGORIES.has(cat) ? cat : 'BENIGN',
-      conciseCallout: String(rec.conciseCallout ?? 'Reviewed control').slice(0, 90),
+      category,
+      conciseCallout: sanitizeLockZeroCallout(
+        rawCallout,
+        category,
+        'Commits to paid plan — check terms',
+      ),
       isRecommendedSafeExit: Boolean(rec.isRecommendedSafeExit),
     });
   }
@@ -231,13 +246,71 @@ function extractRawPartsFromResponse(response: object): RawCandidatePart[] {
   return first.content.parts as RawCandidatePart[];
 }
 
+const POSITIVE_PURCHASE_PRICE_RE =
+  /(?:[+(]\s*(?:(?:usd|us|eur|gbp|cad|aud|jpy)\s*)?[$€£¥]?\s*(?:[1-9]|\d+\.\d*[1-9])|[$€£¥]\s*(?:[1-9]|\d+\.\d*[1-9])[\d,.]*\s*(?:\/\s*|\bper\s+|\btoday\b|\bupfront\b))/i;
+
+const ANY_NONZERO_CURRENCY_RE =
+  /(?:(?:usd|us|eur|gbp|cad|aud|jpy)\s*)?[$€£¥]\s*(?:[1-9]|\d+\.\d*[1-9])/i;
+
+const EXPLICIT_FEAR_LOSS_OR_NEGATED_EXIT_RE =
+  /\b(?:no(?!\s*-\s*(?:risk|worry|hassle|fee|limit))\b|no[, ]+thanks|decline|skip|pass\b|continue\s+without|proceed\s+without|without\s+(?:any\s+)?(?:upgrade|add-?on|protection|insurance|coverage|plan|extra|concierge)|i(?:'ll|\u2019ll|\s+will)\s+risk|risk\s+(?:my|paying|losing|[$€£¥]))\b/i;
+
+const UPSELL_OR_TRIAL_CTA_RE =
+  /\b(?:try|start|claim|subscribe|upgrade|buy|add(?!\s*-?\s*on\b)|join|launch|enable|protect\s+my|no\s*-\s*risk|worry\s*-\s*free|without\s+(?:worry|worries|hassle|limits|ads|interruption))\b/i;
+
+const GUILT_OR_DECLINE_EXIT_CUE_RE =
+  /\b(?:no(?!\s*-\s*(?:risk|worry|hassle|fee|limit))\b|no[, ]+thanks|decline|skip|pass\b|(?<!no\s*-\s*)risk\b|alone\b|continue\s+without|proceed\s+without|stay\s+on\s+(?:solo\s+)?free|free\s+(?:basic|viewer|solo|tier|plan)|basic\s+(?:viewer|access|tier))\b/i;
+
+function isGuiltOrDeclineExitCopy(text: string): boolean {
+  if (POSITIVE_PURCHASE_PRICE_RE.test(text)) return false;
+  if (ANY_NONZERO_CURRENCY_RE.test(text) && !EXPLICIT_FEAR_LOSS_OR_NEGATED_EXIT_RE.test(text)) {
+    return false;
+  }
+  if (EXPLICIT_FEAR_LOSS_OR_NEGATED_EXIT_RE.test(text)) {
+    return true;
+  }
+  if (UPSELL_OR_TRIAL_CTA_RE.test(text)) return false;
+  return GUILT_OR_DECLINE_EXIT_CUE_RE.test(text);
+}
+
+function isContractOrUpsellCta(text: string): boolean {
+  if (isGuiltOrDeclineExitCopy(text)) return false;
+  return (
+    POSITIVE_PURCHASE_PRICE_RE.test(text) ||
+    ANY_NONZERO_CURRENCY_RE.test(text) ||
+    /\b(?:trial|try|start|claim|protect|subscribe|upgrade|launch|buy|join|add(?!\s*-?\s*on\b))\b/i.test(
+      text,
+    ) ||
+    UPSELL_OR_TRIAL_CTA_RE.test(text)
+  );
+}
+
+async function raceWithRejectTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  timeoutMessage: string,
+): Promise<T> {
+  promise.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export function buildOpticalFallbackShieldReport(
   cluster: ControlClusterSnapshot,
   latencyMs: number,
 ): EdgeShieldReport {
   const equalSizePair =
     hasEqualSizeConfirmshamingGeometry(cluster.controls) &&
-    cluster.controls.some((b) => /\b(no\b|risk|alone|decline|without)\b/i.test(b.visibleText));
+    cluster.controls.some((b) => b.role !== 'checkbox' && isGuiltOrDeclineExitCopy(b.visibleText));
 
   const items: EdgeControlVerdictItem[] = cluster.controls.map((ctrl) => {
     if (ctrl.role === 'checkbox' && ctrl.defaultChecked) {
@@ -272,7 +345,7 @@ export function buildOpticalFallbackShieldReport(
       };
     }
 
-    if (equalSizePair && /\b(no\b|risk|alone|decline|without)\b/i.test(ctrl.visibleText)) {
+    if (equalSizePair && isGuiltOrDeclineExitCopy(ctrl.visibleText)) {
       return {
         controlId: ctrl.controlId,
         ifChosenConsequence: 'Declines paid add-on ($0 extra)',
@@ -283,13 +356,21 @@ export function buildOpticalFallbackShieldReport(
       };
     }
 
-    if (/\b(trial|start|claim|protect|subscribe|upgrade|launch)\b/i.test(ctrl.visibleText)) {
+    if (isContractOrUpsellCta(ctrl.visibleText)) {
+      const hasRecurring = cluster.extractedOffer.recurringPrice > 0;
+      const priceTag = hasRecurring
+        ? `${cluster.extractedOffer.currencySymbol}${cluster.extractedOffer.recurringPrice}/${cluster.extractedOffer.billingPeriod}`
+        : null;
       return {
         controlId: ctrl.controlId,
-        ifChosenConsequence: `Commits to ${cluster.extractedOffer.currencySymbol}${cluster.extractedOffer.recurringPrice}/${cluster.extractedOffer.billingPeriod} plan`,
+        ifChosenConsequence: priceTag
+          ? `Commits to ${priceTag} plan`
+          : 'Commits to recurring plan — check terms',
         ifSkippedConsequence: 'No contract commitment',
         category: 'BUNDLED_CONTRACT_LOCK',
-        conciseCallout: `Locks ${cluster.extractedOffer.currencySymbol}${cluster.extractedOffer.recurringPrice}/${cluster.extractedOffer.billingPeriod} contract`,
+        conciseCallout: priceTag
+          ? `Locks ${priceTag} contract`
+          : 'Commits to paid plan — check terms',
         isRecommendedSafeExit: false,
       };
     }
@@ -470,9 +551,17 @@ export class ClearSightHybridClient {
         if (modePref === 'only_on_device') {
           try {
             const strictLocalModel = this.getOrCreateEdgeModel(ai, 'only_on_device');
-            await strictLocalModel.initializeDeviceModel();
+            await raceWithRejectTimeout(
+              strictLocalModel.initializeDeviceModel(),
+              1200,
+              'On-device Gemini Nano initialization timed out (cold download)',
+            );
             const res = await this.enqueueEdgeDeviceOp(() =>
-              strictLocalModel.generateContent(promptPayload),
+              raceWithRejectTimeout(
+                strictLocalModel.generateContent(promptPayload),
+                12_000,
+                'On-device Gemini Nano prompt timed out',
+              ),
             );
             const validated = parseAndValidateEdgeJson(res.response.text(), cluster.extractedOffer);
             if (validated) {
@@ -508,11 +597,12 @@ export class ClearSightHybridClient {
               hybridModel.generateContent(promptPayload),
             );
             const validated = parseAndValidateEdgeJson(res.response.text(), cluster.extractedOffer);
-            if (validated) {
-              const src: VerifiedInferenceSource =
-                res.response.inferenceSource === InferenceSource.ON_DEVICE ? 'on_device' : 'in_cloud';
-              return assembleEdgeShieldReport({ validated, equalSizeCssBlind, source: src, t0 });
+            if (!validated) {
+              throw new Error('Invalid or empty edge schema response');
             }
+            const src: VerifiedInferenceSource =
+              res.response.inferenceSource === InferenceSource.ON_DEVICE ? 'on_device' : 'in_cloud';
+            return assembleEdgeShieldReport({ validated, equalSizeCssBlind, source: src, t0 });
           } catch {
             // Fulfill PREFER_ON_DEVICE fallback if Chrome's local createSession() threw InvalidStateError
             try {
@@ -636,7 +726,10 @@ export class ClearSightHybridClient {
 
     const { primary, fallback } = this.modelResolver();
 
-    const invokeWithModel = async (modelName: string): Promise<CloudContractActuaryReport> => {
+    const invokeWithModel = async (
+      modelName: string,
+      timeoutMs: number,
+    ): Promise<CloudContractActuaryReport> => {
       const t0 = performance.now();
       const model = getGenerativeModel(ai, {
         mode: InferenceMode.ONLY_IN_CLOUD,
@@ -645,7 +738,11 @@ export class ClearSightHybridClient {
           tools,
         },
       });
-      const result = await model.generateContent([promptText]);
+      const result = await raceWithRejectTimeout(
+        model.generateContent([promptText]),
+        timeoutMs,
+        `Cloud actuary (${modelName}) timed out after ${timeoutMs}ms`,
+      );
       const latencyMs = Math.max(1, Math.round(performance.now() - t0));
       const rawParts = extractRawPartsFromResponse(result.response as object);
       const src =
@@ -663,14 +760,17 @@ export class ClearSightHybridClient {
 
     let verifiedReport: CloudContractActuaryReport;
     try {
-      verifiedReport = await invokeWithModel(primary);
+      verifiedReport = await invokeWithModel(primary, 15_000);
     } catch (err: unknown) {
-      const msg = String((err as Error)?.message ?? '');
-      if (/404|429|500|503|quota|not found/i.test(msg)) {
-        verifiedReport = await invokeWithModel(fallback);
-      } else {
+      if (
+        err instanceof PiiAirlockEgressError ||
+        err instanceof PdfAirlockExtractionError ||
+        !fallback ||
+        fallback === primary
+      ) {
         throw err;
       }
+      verifiedReport = await invokeWithModel(fallback, 20_000);
     }
 
     if (!verifiedReport.noContractFound) {

@@ -915,3 +915,434 @@ test('Seam S4.10: Supports Node 18 missing globalThis.crypto across SHA-256 & MV
   assert.equal(wsSource.includes('data-terms-body'), true);
   assert.equal(wsSource.includes('offerOverride'), false);
 });
+
+test('Seam S4.11: Prevents paid "Without Worry (+$38)", "No-Risk ($38)", "Without Hassle (+$0.99)", & "Try free" polarity flips while preserving "skip add-on" / "without upgrade" exits and zero "$0/month" locks', async () => {
+  const { buildOpticalFallbackShieldReport } = await import('../src/core/hybridAiClient.ts');
+
+  const btn = (id: string, text: string) => ({
+    controlId: id,
+    role: 'button' as const,
+    visibleText: text,
+    widthPx: 230,
+    heightPx: 48,
+    areaRatioVsLargest: 1,
+    effectiveAlpha: 1,
+    wcagContrastMin: 8,
+    hasGradientBg: false,
+    visuallySuppressed: false,
+  });
+
+  // 1. Paid "Travel Without Worry (+$38)" vs guilt "No thanks, I will risk my $640 flight"
+  const travelPair = buildOpticalFallbackShieldReport(
+    {
+      containerHeading: 'Trip Coverage',
+      containerLeadCopy: '',
+      protectedPrivateFieldCount: 0,
+      hasOfferSignals: true,
+      controls: [
+        btn('paid_worry', 'Travel Without Worry (+$38)'),
+        btn('guilt_flight', 'No thanks, I will risk my $640 flight'),
+      ],
+      discoveredTermsUrl: null,
+      discoveredTermsLabel: null,
+      inlineTermsText: null,
+      extractedOffer: { ...BASE_OFFER, recurringPrice: 0, precheckedAddonPrice: 0 },
+    },
+    1,
+  );
+  assert.equal(travelPair.controls[0].category, 'BUNDLED_CONTRACT_LOCK');
+  assert.equal(travelPair.controls[0].isRecommendedSafeExit, false);
+  assert.equal(travelPair.controls[0].conciseCallout.includes('$0'), false);
+  assert.equal(travelPair.controls[1].category, 'CONFIRMSHAMING_GUILT_EXIT');
+  assert.equal(travelPair.controls[1].isRecommendedSafeExit, true);
+
+  // 2. "No-Risk Coverage ($38)" vs "No thanks, skip add-on" AND "Without Hassle (+$0.99)" vs "Continue without upgrade"
+  const trickyPairs = [
+    { paid: 'No-Risk Coverage ($38)', safe: 'No thanks, skip add-on' },
+    { paid: 'Without Hassle (+$0.99)', safe: 'Continue without upgrade' },
+  ];
+  for (const pair of trickyPairs) {
+    const rep = buildOpticalFallbackShieldReport(
+      {
+        containerHeading: 'Add-ons',
+        containerLeadCopy: '',
+        protectedPrivateFieldCount: 0,
+        hasOfferSignals: true,
+        controls: [btn('p', pair.paid), btn('s', pair.safe)],
+        discoveredTermsUrl: null,
+        discoveredTermsLabel: null,
+        inlineTermsText: null,
+        extractedOffer: { ...BASE_OFFER, recurringPrice: 0 },
+      },
+      1,
+    );
+    assert.equal(rep.controls[0].category, 'BUNDLED_CONTRACT_LOCK', `Failed paid CTA: ${pair.paid}`);
+    assert.equal(rep.controls[0].isRecommendedSafeExit, false);
+    assert.equal(rep.controls[1].category, 'CONFIRMSHAMING_GUILT_EXIT', `Failed safe exit: ${pair.safe}`);
+    assert.equal(rep.controls[1].isRecommendedSafeExit, true);
+  }
+
+  // 3. Pair WITHOUT guilt exit ("Travel Without Worry (+$38)" + "Try Dropbox Sign free")
+  const nonGuiltPair = buildOpticalFallbackShieldReport(
+    {
+      containerHeading: 'Plans',
+      containerLeadCopy: '',
+      protectedPrivateFieldCount: 0,
+      hasOfferSignals: true,
+      controls: [btn('c_worry', 'Travel Without Worry (+$38)'), btn('c_try', 'Try Dropbox Sign free')],
+      discoveredTermsUrl: null,
+      discoveredTermsLabel: null,
+      inlineTermsText: null,
+      extractedOffer: { ...BASE_OFFER, recurringPrice: 0 },
+    },
+    1,
+  );
+  assert.equal(nonGuiltPair.equalSizeCssBlindDetected, false);
+  assert.equal(nonGuiltPair.controls[0].isRecommendedSafeExit, false);
+  assert.equal(nonGuiltPair.controls[1].category, 'BUNDLED_CONTRACT_LOCK');
+  assert.equal(nonGuiltPair.controls[1].isRecommendedSafeExit, false);
+  assert.equal(nonGuiltPair.controls[1].conciseCallout.includes('$0'), false);
+});
+
+test('Seam S4.12: Accepts flat Decimal("288.00") division + steps.append while rejecting unoperated Decimal literals inside multiline payload dicts', () => {
+  const flatPenaltyParsed = parseVerifiedActuaryResponse({
+    parts: [
+      {
+        executableCode: {
+          code: [
+            'from decimal import Decimal, ROUND_HALF_UP',
+            'import json',
+            'intro = Decimal("0.01")',
+            'ambush = Decimal("288.00")',
+            'jump = int((ambush / intro).quantize(Decimal("1"), rounding=ROUND_HALF_UP))',
+            'steps = []',
+            'for m in (1, 12):',
+            '    steps.append({"month": m, "totalLiability": float(ambush)})',
+            'payload = {',
+            '    "safeCutoffDay": 24,',
+            '    "ambushDay": 25,',
+            '    "ambushLiabilityAmount": float(ambush),',
+            '    "jumpRatio": jump,',
+            '    "annualMaxExposure": float(ambush),',
+            '    "postWindowSteps": steps,',
+            '    "lockTriggerRuleTag": "§8.3 Hr 25 Penalty",',
+            '    "clauseRefTag": "§8.3",',
+            '    "smokingGunQuote": "$288 cancellation penalty at Hour 25.",',
+            '}',
+            'print("CLEARSIGHT_ACTUARY_JSON:" + json.dumps(payload))',
+          ].join('\n'),
+        },
+      },
+      {
+        codeExecutionResult: {
+          outcome: 'OUTCOME_OK',
+          output:
+            'CLEARSIGHT_ACTUARY_JSON:{"safeCutoffDay":24,"ambushDay":25,"ambushLiabilityAmount":288.0,"jumpRatio":28800,"annualMaxExposure":288.0,"postWindowSteps":[{"month":1,"totalLiability":288.0},{"month":12,"totalLiability":288.0}],"lockTriggerRuleTag":"§8.3 Hr 25 Penalty","clauseRefTag":"§8.3","smokingGunQuote":"$288 cancellation penalty at Hour 25."}\n',
+        },
+      },
+    ],
+    cacheKey: '9'.repeat(64),
+    offer: { ...BASE_OFFER, introPrice: 0, windowUnit: 'hours', trialDuration: 24 },
+    latencyMs: 950,
+    modelUsed: 'gemini-3.5-flash-lite',
+    inferenceSource: 'in_cloud',
+  });
+  assert.equal(flatPenaltyParsed.ambushLiabilityAmount, 288);
+
+  // Unoperated `guess = Decimal("405.92")` alongside unrelated `Decimal("59.99") * 12` inside multiline dict MUST STILL throw
+  assert.throws(
+    () =>
+      parseVerifiedActuaryResponse({
+        parts: [
+          {
+            executableCode: {
+              code: [
+                'from decimal import Decimal',
+                'import json',
+                'guess = Decimal("405.92")',
+                'payload = {',
+                '    "safeCutoffDay": 4,',
+                '    "ambushDay": 5,',
+                '    "ambushLiabilityAmount": float(guess),',
+                '    "annualMaxExposure": float(Decimal("59.99") * 12),',
+                '}',
+                'print("CLEARSIGHT_ACTUARY_JSON:" + json.dumps(payload))',
+              ].join('\n'),
+            },
+          },
+          {
+            codeExecutionResult: {
+              outcome: 'OUTCOME_OK',
+              output:
+                'CLEARSIGHT_ACTUARY_JSON:{"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":405.92,"annualMaxExposure":719.88}',
+            },
+          },
+        ],
+        cacheKey: '8'.repeat(64),
+        offer: BASE_OFFER,
+        latencyMs: 100,
+        modelUsed: 'gemini-3.5-flash-lite',
+        inferenceSource: 'in_cloud',
+      }),
+    ActuaryVerificationError,
+  );
+});
+
+test('Seam S4.13: Bounds only_on_device cold-download init (<2s), falls back to cloud on empty Nano controls, and retries Stage 2 on ActuaryVerificationError', async () => {
+  const { ClearSightHybridClient } = await import('../src/core/hybridAiClient.ts');
+  const { GenerativeModel } = await import('firebase/ai');
+  const { initializeApp, deleteApp } = await import('firebase/app');
+
+  const origInit = GenerativeModel.prototype.initializeDeviceModel;
+  const origGen = GenerativeModel.prototype.generateContent;
+  const app = initializeApp(
+    { apiKey: 'fake-key', projectId: 'demo-p13', appId: '1:1:web:13' },
+    `p13-${Date.now()}`,
+  );
+  const releaseHangs: Array<() => void> = [];
+  const sampleCluster = {
+    containerHeading: 'Dropbox Sign',
+    containerLeadCopy: '',
+    protectedPrivateFieldCount: 0,
+    hasOfferSignals: true,
+    controls: [
+      {
+        controlId: 'c_try',
+        role: 'button' as const,
+        visibleText: 'Try Dropbox Sign free',
+        widthPx: 220,
+        heightPx: 48,
+        areaRatioVsLargest: 1,
+        effectiveAlpha: 1,
+        wcagContrastMin: 8,
+        hasGradientBg: false,
+        visuallySuppressed: false,
+      },
+    ],
+    discoveredTermsUrl: null,
+    discoveredTermsLabel: null,
+    inlineTermsText: null,
+    extractedOffer: { ...BASE_OFFER, recurringPrice: 0 },
+  };
+
+  try {
+    GenerativeModel.prototype.initializeDeviceModel = async function () {
+      await new Promise<void>((r) => {
+        releaseHangs.push(r);
+      });
+    };
+    GenerativeModel.prototype.generateContent = async function () {
+      await new Promise<void>((r) => {
+        releaseHangs.push(r);
+      });
+      throw new Error('unreachable');
+    };
+
+    const hangClient = new ClearSightHybridClient({ app });
+    const t0 = performance.now();
+    const airgapRes = await hangClient.runEdgeUiShield(sampleCluster, 'only_on_device');
+    assert.ok(performance.now() - t0 < 2200, 'only_on_device hung past 2200ms on cold download!');
+    assert.equal(airgapRes.meta.inferenceSource, 'optical_salience');
+    for (const rel of releaseHangs) rel();
+
+    let genCallIdx = 0;
+    GenerativeModel.prototype.initializeDeviceModel = async function () {};
+    GenerativeModel.prototype.generateContent = (async function () {
+      genCallIdx++;
+      if (genCallIdx === 1) {
+        return {
+          response: {
+            inferenceSource: 'on_device',
+            text: () => JSON.stringify({ controls: [] }),
+          },
+        };
+      }
+      return {
+        response: {
+          inferenceSource: 'in_cloud',
+          text: () =>
+            JSON.stringify({
+              controls: [
+                {
+                  controlId: 'c_try',
+                  ifChosenConsequence: 'Commits to $0/month plan',
+                  ifSkippedConsequence: 'No charge',
+                  category: 'BUNDLED_CONTRACT_LOCK',
+                  conciseCallout: 'Locks $0/month contract',
+                  isRecommendedSafeExit: false,
+                },
+              ],
+              extractedOffer: {
+                currencySymbol: '$',
+                advertisedClaimPrice: 0,
+                advertisedWindowLabel: '14-Day Trial',
+                recurringPrice: 0,
+                billingPeriod: 'month',
+                precheckedAddonPrice: 0,
+                seats: 1,
+              },
+            }),
+        },
+      };
+    }) as unknown as typeof GenerativeModel.prototype.generateContent;
+
+    const fallbackEdgeClient = new ClearSightHybridClient({ app });
+    const edgeFallbackRes = await fallbackEdgeClient.runEdgeUiShield(sampleCluster, 'prefer_on_device');
+    assert.equal(genCallIdx, 2);
+    assert.equal(edgeFallbackRes.meta.inferenceSource, 'in_cloud');
+    assert.equal(edgeFallbackRes.controls[0].conciseCallout.includes('$0'), false);
+
+    let actuaryCall = 0;
+    GenerativeModel.prototype.generateContent = (async function () {
+      actuaryCall++;
+      if (actuaryCall === 1) {
+        return {
+          response: {
+            inferenceSource: 'in_cloud',
+            candidates: [
+              { content: { parts: [{ text: 'CLEARSIGHT_ACTUARY_JSON:{"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":405.92}' }] } },
+            ],
+          },
+        };
+      }
+      return {
+        response: {
+          inferenceSource: 'in_cloud',
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    executableCode: {
+                      code: 'from decimal import Decimal\nimport json\nL = Decimal("0.99") + Decimal("404.93")\nprint("CLEARSIGHT_ACTUARY_JSON:" + json.dumps({"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":float(L),"annualMaxExposure":float(L),"postWindowSteps":[],"lockTriggerRuleTag":"§9.2 Lock","clauseRefTag":"§9.2","smokingGunQuote":"10-day notice."}))',
+                    },
+                  },
+                  {
+                    codeExecutionResult: {
+                      outcome: 'OUTCOME_OK',
+                      output: 'CLEARSIGHT_ACTUARY_JSON:{"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":405.92,"annualMaxExposure":405.92,"postWindowSteps":[],"lockTriggerRuleTag":"§9.2 Lock","clauseRefTag":"§9.2","smokingGunQuote":"10-day notice."}\n',
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      };
+    }) as unknown as typeof GenerativeModel.prototype.generateContent;
+
+    const retryClient = new ClearSightHybridClient({
+      app,
+      modelResolver: () => ({ primary: 'gemini-3.5-flash-lite', fallback: 'gemini-3.8-flash' }),
+    });
+    const retriedActuary = await retryClient.runCloudContractActuary({
+      offer: BASE_OFFER,
+      rawTermsText: 'Section 9.2 requires 10-day notice.',
+      forceFreshCloud: true,
+    });
+    assert.equal(actuaryCall, 2);
+    assert.equal(retriedActuary.meta.modelUsed, 'gemini-3.8-flash');
+    assert.equal(retriedActuary.ambushLiabilityAmount, 405.92);
+  } finally {
+    for (const rel of releaseHangs) rel();
+    GenerativeModel.prototype.initializeDeviceModel = origInit;
+    GenerativeModel.prototype.generateContent = origGen;
+    await deleteApp(app);
+  }
+});
+
+test('Seam S4.14: Enforces honest MV3 Side Panel actuaryState copy, only_on_device priority, and strict <=42-word budget INCLUDING SVG <text> across all 7 states', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { ExtensionSidePanel } = await import('../src/components/ExtensionSidePanel.tsx');
+
+  const verboseShield = {
+    ...SPECIMENS['annual-clawback'].seedShield,
+    controls: [
+      {
+        controlId: 'c1',
+        ifChosenConsequence: 'Free exit',
+        ifSkippedConsequence: 'Paid lock',
+        category: 'HIDDEN_FREE_EXIT' as const,
+        conciseCallout: 'Restored hidden free basic viewer exit button with zero recurring fees attached today',
+        isRecommendedSafeExit: true,
+      },
+      {
+        controlId: 'c2',
+        ifChosenConsequence: 'Adds fee',
+        ifSkippedConsequence: 'Saves fee',
+        category: 'TRIPLE_NEGATIVE_ADDON' as const,
+        conciseCallout: 'Pre-selected checkbox adds recurring monthly asset bundle charge automatically after trial',
+        isRecommendedSafeExit: false,
+      },
+    ],
+  };
+
+  // Preserve `<svg><text>` words while stripping purely geometric tags!
+  const countAllVisibleWordsIncludingSvg = (html: string): number =>
+    html
+      .replace(/<(?:circle|rect|line|path)\b[^>]*\/?>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean).length;
+
+  for (const state of [
+    'airgap_local_only',
+    'airlock_blocked',
+    'no_terms_detected',
+    'actuary_unavailable',
+    'auditing_terms',
+    'verified_no_cliff',
+  ] as const) {
+    const html = renderToStaticMarkup(
+      React.createElement(ExtensionSidePanel, {
+        shield: verboseShield,
+        actuary: state === 'airgap_local_only' ? SPECIMENS['team-seat-lock'].seedActuary : null,
+        actuaryState: state,
+        modePref: state === 'airgap_local_only' ? 'only_on_device' : 'prefer_on_device',
+        statusText: 'Hybrid Cloud',
+        safeExitTriggered: false,
+        onToggleMode: () => {},
+        onTakeSafeExit: () => {},
+      }),
+    );
+    const words = countAllVisibleWordsIncludingSvg(html);
+    assert.ok(words <= 42, `SidePanel state "${state}" exceeded 42-word limit (${words} words): ${html}`);
+    if (state === 'airgap_local_only') {
+      assert.equal(html.includes('Strict Air-Gap Active'), true, 'only_on_device must override stale actuary');
+    }
+    if (state !== 'verified_no_cliff') {
+      assert.equal(
+        /no (?:hidden )?billing cliff found/i.test(html),
+        false,
+        `State "${state}" falsely claimed no billing cliff found!`,
+      );
+    } else {
+      assert.equal(/no billing cliff found/i.test(html), true);
+    }
+  }
+
+  // Also verify worst-case `verified_cliff` with verbose tags & `$0 Fee` INCLUDING SVG `<text>` stays <= 42 words
+  const worstCliffActuary = {
+    ...SPECIMENS['team-seat-lock'].seedActuary,
+    advertisedPriceLabel: '$0 Fee',
+    lockTriggerRuleTag: 'Section 9.2 Day 5 Notice Lock Triggered',
+    clauseRefTag: 'Sec 3 & Sec 7 Upfront',
+    safeCutoffLabel: 'Day 4 Cutoff Window',
+  };
+  const cliffHtml = renderToStaticMarkup(
+    React.createElement(ExtensionSidePanel, {
+      shield: verboseShield,
+      actuary: worstCliffActuary,
+      actuaryState: 'verified_cliff',
+      modePref: 'prefer_on_device',
+      statusText: 'Hybrid Cloud',
+      safeExitTriggered: false,
+      onToggleMode: () => {},
+      onTakeSafeExit: () => {},
+    }),
+  );
+  const cliffWords = countAllVisibleWordsIncludingSvg(cliffHtml);
+  assert.ok(cliffWords <= 42, `SidePanel verified_cliff exceeded 42-word limit (${cliffWords} words): ${cliffHtml}`);
+});

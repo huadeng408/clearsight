@@ -664,6 +664,14 @@ function hasGenuineDecimalComputation(pythonSource: string): boolean {
     (/[+*/-]|\.quantize\s*\(/.test(expr)) &&
     (/\bDecimal\s*\(/.test(expr) || refsSet(expr, decimalVars));
 
+  const participatingDecimalVars = new Set<string>();
+  const isDirectlyOperatedDecimalVar = (expr: string, id: string): boolean => {
+    const directOpRe = new RegExp(
+      `\\b${id}\\b\\s*(?:[+*/-]|\\.quantize\\s*\\()|[+*/-]\\s*\\(?\\s*\\b${id}\\b`,
+    );
+    return directOpRe.test(expr);
+  };
+
   for (let pass = 0; pass < 4; pass++) {
     let currentDefName: string | null = null;
     for (const stmt of statements) {
@@ -685,11 +693,40 @@ function hasGenuineDecimalComputation(pythonSource: string): boolean {
         }
       }
 
+      if (hasDecimalArith(stmt)) {
+        for (const id of decimalVars) {
+          if (isDirectlyOperatedDecimalVar(stmt, id)) {
+            participatingDecimalVars.add(id);
+          }
+        }
+      }
+
+      const mutCallMatch = stmt.match(
+        /^\s*([A-Za-z_]\w*)\s*\.\s*(?:append|extend|update)\s*\(([\s\S]*)\)\s*$/,
+      );
+      if (mutCallMatch) {
+        const containerId = mutCallMatch[1];
+        const argExpr = mutCallMatch[2];
+        if (/\bDecimal\s*\(/.test(argExpr) || refsSet(argExpr, decimalVars)) {
+          decimalVars.add(containerId);
+        }
+        if (
+          hasDecimalArith(argExpr) ||
+          refsSet(argExpr, computedDecimalVars) ||
+          refsSet(argExpr, participatingDecimalVars)
+        ) {
+          computedDecimalVars.add(containerId);
+        }
+        continue;
+      }
+
       const split = findTopLevelAssignmentSplit(stmt);
       if (!split) continue;
       const rhsHasDecimal = /\bDecimal\s*\(/.test(split.rhs) || refsSet(split.rhs, decimalVars);
       const rhsIsComputed =
-        hasDecimalArith(split.rhs) || refsSet(split.rhs, computedDecimalVars);
+        hasDecimalArith(split.rhs) ||
+        refsSet(split.rhs, computedDecimalVars) ||
+        refsSet(split.rhs, participatingDecimalVars);
       if (rhsHasDecimal || rhsIsComputed) {
         const lhsNoAnnotation = stripBracketSubscripts(split.lhs.split(':')[0]);
         for (const rawId of lhsNoAnnotation.split(',')) {
@@ -714,6 +751,11 @@ function hasGenuineDecimalComputation(pythonSource: string): boolean {
   }
   if (!anyGenuineArith) return false;
 
+  const verifiedOutputVars = new Set<string>([
+    ...computedDecimalVars,
+    ...participatingDecimalVars,
+  ]);
+
   // Verify explicit `"ambushLiabilityAmount": <expr>` dict entries derive from computed Decimal state
   const ambushEntryRe = /['"]ambushLiabilityAmount['"]\s*:\s*/g;
   let entryMatch: RegExpExecArray | null;
@@ -725,7 +767,7 @@ function hasGenuineDecimalComputation(pythonSource: string): boolean {
       /__STR__\s*\+|\+\s*__STR__/g,
       ' ',
     );
-    if (!hasDecimalArith(valExpr) && !refsSet(valExpr, computedDecimalVars)) {
+    if (!hasDecimalArith(valExpr) && !refsSet(valExpr, verifiedOutputVars)) {
       return false;
     }
   }
@@ -739,7 +781,7 @@ function hasGenuineDecimalComputation(pythonSource: string): boolean {
     if (
       userTokens.length > 0 &&
       !hasDecimalArith(lastPrint) &&
-      !userTokens.some((t) => computedDecimalVars.has(t))
+      !userTokens.some((t) => verifiedOutputVars.has(t))
     ) {
       return false;
     }

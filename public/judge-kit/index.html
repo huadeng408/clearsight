@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ClearSight — Hosted Judge Interactive Kit (#BuildHybridAI)</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+    background: #FAF9F6;
+    color: #121316;
+    line-height: 1.55;
+    padding: 48px 24px;
+  }
+  .wrap { max-width: 880px; margin: 0 auto; }
+  .pill {
+    display: inline-block;
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #0D7A5F;
+    background: #EAF6F2;
+    padding: 5px 12px;
+    border-radius: 999px;
+    margin-bottom: 14px;
+  }
+  h1 { font-size: 32px; font-weight: 800; letter-spacing: -0.025em; margin-bottom: 10px; }
+  .lead { font-size: 16px; color: #4A4E58; margin-bottom: 28px; }
+  .grid { display: grid; grid-template-columns: 1fr; gap: 14px; margin-bottom: 32px; }
+  .card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    background: #FFFFFF;
+    border: 1px solid #E2E0DA;
+    border-radius: 14px;
+    padding: 18px 22px;
+    text-decoration: none;
+    color: inherit;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .card:hover {
+    border-color: #121316;
+    box-shadow: 0 8px 24px rgba(18, 19, 22, 0.06);
+  }
+  .card-title { font-size: 16.5px; font-weight: 700; margin-bottom: 4px; }
+  .card-sub { font-size: 14px; color: #555963; }
+  .cta {
+    flex-shrink: 0;
+    font-size: 14px;
+    font-weight: 700;
+    color: #0D7A5F;
+    background: #EAF6F2;
+    padding: 8px 14px;
+    border-radius: 9px;
+  }
+  .section-label {
+    font-size: 13.5px;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #6B707B;
+    margin-bottom: 12px;
+  }
+  .back-link { font-size: 14.5px; font-weight: 600; color: #121316; }
+</style>
+</head>
+<body>
+  <main class="wrap" data-cs-ignore="true">
+    <span class="pill">Zero Setup · Instant Chrome MV3 &amp; PDF Airlock Fixtures</span>
+    <h1>ClearSight Judge Interactive Test Kit</h1>
+    <p class="lead">
+      Load the ClearSight Chrome MV3 Extension (<code>dist-ext/</code>), open any mock merchant checkout below, and press <strong>Alt+Shift+S</strong> — or download the PDF contract fixtures to drop into the <a class="back-link" href="/">Web X-Ray Studio</a> Omni-Bar.
+    </p>
+
+    <div class="section-label">1. Live Mock Merchant Checkouts (For Chrome MV3 Extension · Press Alt+Shift+S)</div>
+    <div class="grid">
+      <a class="card" href="./teampulse_checkout.html">
+        <div>
+          <div class="card-title">TeamPulse Workspace — "$0 Free Trial" &rarr; $1,083 Day-8 3-Seat Lock</div>
+          <div class="card-sub">Tests 0-input-byte corporate card isolation, suppressed 28%-opacity $0 exit restoration, and 1-click Safe Exit.</div>
+        </div>
+        <span class="cta">Open Checkout &rarr;</span>
+      </a>
+
+      <a class="card" href="./skyjet_checkout.html">
+        <div>
+          <div class="card-title">SkyJet Airways — Equal-Size Confirmshaming Buttons &amp; Hour-25 $288 Tariff</div>
+          <div class="card-sub">Tests semantic guilt-shaming decoding where CSS contrast blockers are blind, plus Strict Air-Gap 1ms mode.</div>
+        </div>
+        <span class="cta">Open Checkout &rarr;</span>
+      </a>
+
+      <a class="card" href="./checkout.html">
+        <div>
+          <div class="card-title">CreativeStudio Pro — "$0.99 Trial" &rarr; $405.92 Day-5 Notice Cliff (24-Page MSA)</div>
+          <div class="card-sub">Tests Page-19 rolling 10-day notice lock (§9.2) &amp; 50% balance penalty (§14.3) with triple-negative +$14.99/mo checkbox.</div>
+        </div>
+        <span class="cta">Open Checkout &rarr;</span>
+      </a>
+    </div>
+
+    <div class="section-label">2. Contract PDF Airlock Fixtures (Drop into Web Studio Omni-Bar)</div>
+    <div class="grid">
+      <a class="card" href="./DevCloud_API_Trial_Alex.pdf" download>
+        <div>
+          <div class="card-title">DevCloud_API_Trial_Alex.pdf (Valid /FlateDecode Contract + Synthetic PII)</div>
+          <div class="card-sub">Decompresses locally via fflate, redacts synthetic email/Luhn card/API key on-device (0 binary bytes sent), and plots the Day-4 $261 cliff.</div>
+        </div>
+        <span class="cta">Download PDF</span>
+      </a>
+
+      <a class="card" href="./Encrypted_Vendor_Trap.pdf" download>
+        <div>
+          <div class="card-title">Encrypted_Vendor_Trap.pdf (Adversarial /Encrypt Fail-Closed Specimen)</div>
+          <div class="card-sub">Proves Fail-Closed PdfAirlockExtractionError blocking cloud egress when a PDF stream is encrypted or unmapped.</div>
+        </div>
+        <span class="cta">Download PDF</span>
+      </a>
+    </div>
+
+    <p><a class="back-link" href="/">&larr; Back to ClearSight Web X-Ray Studio</a></p>
+  </main>
+</body>
+</html>

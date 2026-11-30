@@ -153,11 +153,12 @@ async function main() {
     copyDirRecursive(PUBLIC_ICONS, path.join(DIST_WEB, 'icons'));
   }
 
-  // 2. Build clean MV3 Side Panel (`sidepanel.html` -> `dist-ext/`) isolated from Web App Check
+  // 2. Build clean MV3 Side Panel (`sidepanel.html` -> `dist-ext/`) isolated from Web App Check & public/judge-kit
   fs.rmSync(DIST_EXT, { recursive: true, force: true });
   await build({
     configFile: false,
     logLevel: 'warn',
+    publicDir: false,
     plugins: [react()],
     base: './',
     build: {
@@ -197,11 +198,12 @@ async function main() {
     });
   }
 
-  // 4. Write MV3 manifest.json
+  // 4. Write MV3 manifest.json (synced dynamically with package.json version)
+  const pkgVersion = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
   const manifest = {
     manifest_version: 3,
     name: 'ClearSight — Hybrid AI Dark-Pattern & Contract Cliff X-Ray',
-    version: '1.0.1',
+    version: pkgVersion,
     description:
       'Unmasks deceptive subscription UI traps on-device via Gemini Nano and verifies fine-print billing cliffs via Cloud Python.',
     permissions: ['sidePanel', 'activeTab', 'scripting', 'storage'],
@@ -246,8 +248,11 @@ async function main() {
 
   fs.writeFileSync(path.join(DIST_EXT, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
 
-  // 5. Hard MV3 zero-remote-code compliance audit
+  // 5. Hard MV3 zero-remote-code & zero-fixture-bloat compliance audit
   assertZeroMv3RemoteScriptUrls(DIST_EXT);
+  if (fs.existsSync(path.join(DIST_EXT, 'judge-kit'))) {
+    throw new Error('MV3 bundle contamination: public/judge-kit leaked into dist-ext/');
+  }
 
   // 6. Package clearsight-mv3-extension.zip into handoff/
   const zipEntries = collectFilesForZip(DIST_EXT);

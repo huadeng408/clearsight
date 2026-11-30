@@ -10,6 +10,7 @@ import {
   resolveActiveDecisionContainer,
   scanDecisionCluster,
 } from '../core/domClusterResolver.ts';
+import { sanitizeLockZeroCallout } from '../core/telemetryLabels.ts';
 import type { CloudContractActuaryReport, EdgeShieldReport } from '../core/types.ts';
 import type {
   ExtensionMessage,
@@ -147,9 +148,18 @@ function renderTopLayerMarkers(): void {
       target.setAttribute('data-cs-ring', 'trap');
       target.style.outline = '2px solid #C8322B';
       target.style.outlineOffset = '2px';
-      const cliffTag = latestActuary
-        ? `Locks ${latestActuary.currencySymbol}${latestActuary.ambushLiabilityAmount.toFixed(2)}`
-        : verdict.conciseCallout;
+      const hasPositiveCliff =
+        Boolean(latestActuary) &&
+        !latestActuary!.noContractFound &&
+        latestActuary!.ambushLiabilityAmount > 0;
+      const fallbackCallout = sanitizeLockZeroCallout(
+        verdict.conciseCallout,
+        verdict.category,
+        'Commits to paid plan — check terms',
+      );
+      const cliffTag = hasPositiveCliff
+        ? `Locks ${latestActuary!.currencySymbol}${latestActuary!.ambushLiabilityAmount.toFixed(2)}`
+        : fallbackCallout;
       topLayerHost.appendChild(makeBadge(cliffTag, rect.right - 190, rect.top - 30, '#C8322B'));
     }
   }

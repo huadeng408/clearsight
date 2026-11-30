@@ -4,17 +4,68 @@ import type {
   CloudContractActuaryReport,
   EdgeShieldReport,
   HybridModePreference,
+  SidePanelActuaryState,
 } from '../core/types.ts';
 
 interface ExtensionSidePanelProps {
   shield: EdgeShieldReport | null;
   actuary: CloudContractActuaryReport | null;
+  actuaryState?: SidePanelActuaryState;
   modePref: HybridModePreference;
   statusText: string;
   emptyReason?: string;
   safeExitTriggered: boolean;
   onToggleMode: () => void;
   onTakeSafeExit: () => void;
+}
+
+function capWords(text: string, maxWords = 9): string {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (words.length <= maxWords) return words.join(' ');
+  return words.slice(0, maxWords).join(' ');
+}
+
+function resolveNonCliffHeroCopy(
+  actuaryState: SidePanelActuaryState | undefined,
+  modePref: HybridModePreference,
+): { title: string; body: string } {
+  const effective =
+    modePref === 'only_on_device' ? 'airgap_local_only' : (actuaryState ?? 'no_terms_detected');
+  switch (effective) {
+    case 'airgap_local_only':
+      return {
+        title: 'Strict Air-Gap Active',
+        body: 'UI shielded locally (0 bytes sent).',
+      };
+    case 'airlock_blocked':
+      return {
+        title: 'Fail-Closed Airlock Active',
+        body: 'Blocked unverified or encrypted contract locally.',
+      };
+    case 'auditing_terms':
+      return {
+        title: 'Auditing Fine Print…',
+        body: 'Running Cloud Python contract verification.',
+      };
+    case 'actuary_unavailable':
+      return {
+        title: 'UI Controls Shielded',
+        body: 'Cloud actuary unavailable — check in Web Studio.',
+      };
+    case 'verified_no_cliff':
+      return {
+        title: 'Contract Terms Audited',
+        body: '0 input bytes read. No billing cliff found.',
+      };
+    case 'no_terms_detected':
+    case 'idle':
+    case 'verified_cliff':
+    default:
+      return {
+        title: 'UI Controls Shielded',
+        body: 'Drop contract PDF or URL in Web Studio.',
+      };
+  }
 }
 
 /**
@@ -27,6 +78,7 @@ interface ExtensionSidePanelProps {
 export const ExtensionSidePanel: React.FC<ExtensionSidePanelProps> = ({
   shield,
   actuary,
+  actuaryState,
   modePref,
   statusText,
   emptyReason,
@@ -44,7 +96,12 @@ export const ExtensionSidePanel: React.FC<ExtensionSidePanelProps> = ({
     ) ?? null;
 
   const validActuary =
-    actuary && !actuary.noContractFound && actuary.ambushLiabilityAmount > 0 ? actuary : null;
+    modePref !== 'only_on_device' &&
+    actuary &&
+    !actuary.noContractFound &&
+    actuary.ambushLiabilityAmount > 0
+      ? actuary
+      : null;
   const ambushFormatted = validActuary
     ? `${validActuary.currencySymbol}${validActuary.ambushLiabilityAmount.toLocaleString('en-US', {
         minimumFractionDigits: 2,
@@ -109,7 +166,7 @@ export const ExtensionSidePanel: React.FC<ExtensionSidePanelProps> = ({
 
               <div style={{ textAlign: 'right' }}>
                 <div style={{ fontSize: '14px', color: 'var(--vermilion)', fontWeight: 700 }}>
-                  {validActuary.lockTriggerRuleTag}
+                  {capWords(validActuary.lockTriggerRuleTag, 4)}
                 </div>
                 <div
                   style={{
@@ -160,7 +217,7 @@ export const ExtensionSidePanel: React.FC<ExtensionSidePanelProps> = ({
                 fill="#C8322B"
                 fontFamily="Inter, system-ui, sans-serif"
               >
-                {validActuary.clauseRefTag.slice(0, 14)}
+                {capWords(validActuary.clauseRefTag, 3).slice(0, 14)}
               </text>
               <text
                 x={spCliffX}
@@ -171,19 +228,24 @@ export const ExtensionSidePanel: React.FC<ExtensionSidePanelProps> = ({
                 fill="#0D7A5F"
                 fontFamily="Inter, system-ui, sans-serif"
               >
-                {validActuary.safeCutoffLabel}
+                {capWords(validActuary.safeCutoffLabel, 3)}
               </text>
             </svg>
           </div>
         ) : shield ? (
-          <div className="cs-sp-hero-card">
-            <div style={{ fontSize: '15px', fontWeight: 700, color: 'var(--ink)' }}>
-              UI Controls Audited
-            </div>
-            <p style={{ fontSize: '14px', color: 'var(--ink-secondary)', marginTop: '4px' }}>
-              0 private input bytes read. No hidden billing cliff found.
-            </p>
-          </div>
+          (() => {
+            const heroCopy = resolveNonCliffHeroCopy(actuaryState, modePref);
+            return (
+              <div className="cs-sp-hero-card">
+                <div style={{ fontSize: '15px', fontWeight: 700, color: 'var(--ink)' }}>
+                  {heroCopy.title}
+                </div>
+                <p style={{ fontSize: '14px', color: 'var(--ink-secondary)', marginTop: '4px' }}>
+                  {heroCopy.body}
+                </p>
+              </div>
+            );
+          })()
         ) : (
           <div className="cs-sp-hero-card">
             <div style={{ fontSize: '15px', fontWeight: 700, color: 'var(--ink)' }}>
@@ -201,13 +263,13 @@ export const ExtensionSidePanel: React.FC<ExtensionSidePanelProps> = ({
             {safeControl && (
               <div className="cs-sp-check-item">
                 <Check size={16} color="#0D7A5F" strokeWidth={2.6} />
-                <span>{safeControl.conciseCallout}</span>
+                <span>{capWords(safeControl.conciseCallout, 7)}</span>
               </div>
             )}
             {trapCheck && (
               <div className="cs-sp-check-item">
                 <Check size={16} color="#0D7A5F" strokeWidth={2.6} />
-                <span>{trapCheck.conciseCallout}</span>
+                <span>{capWords(trapCheck.conciseCallout, 7)}</span>
               </div>
             )}
             {!safeControl && !trapCheck && (

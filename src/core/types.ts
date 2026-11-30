@@ -15,6 +15,16 @@ export type WindowUnit = 'days' | 'hours';
 
 export type HybridModePreference = 'prefer_on_device' | 'only_on_device';
 
+export type SidePanelActuaryState =
+  | 'idle'
+  | 'auditing_terms'
+  | 'verified_cliff'
+  | 'verified_no_cliff'
+  | 'airgap_local_only'
+  | 'airlock_blocked'
+  | 'actuary_unavailable'
+  | 'no_terms_detected';
+
 export type VerifiedInferenceSource =
   | 'on_device'
   | 'in_cloud'

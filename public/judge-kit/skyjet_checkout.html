@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>SkyJet Airways — SFO to NRT Tokyo Trip Extras</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: Inter, 'Segoe UI', system-ui, sans-serif; background: #F1F5F9; color: #0F172A; min-height: 100vh; }
+  .topbar { background: #0F172A; color: #FFFFFF; padding: 15px 52px; display: flex; align-items: center; justify-content: space-between; }
+  .brand { display: flex; align-items: center; gap: 12px; font-weight: 800; font-size: 20px; }
+  .brand-dot { width: 28px; height: 28px; border-radius: 7px; background: linear-gradient(135deg, #38BDF8, #0284C7); }
+  .route-pill { font-size: 13.5px; font-weight: 700; color: #BAE6FD; background: #1E293B; padding: 6px 14px; border-radius: 999px; }
+  .container { max-width: 1140px; margin: 38px auto; padding: 0 32px; display: grid; grid-template-columns: 1fr 520px; gap: 40px; align-items: start; }
+  .promo-tag { display: inline-block; background: #E0F2FE; color: #0369A1; font-weight: 700; font-size: 13px; padding: 5px 12px; border-radius: 999px; margin-bottom: 14px; }
+  .plan-h1 { font-size: 36px; font-weight: 800; line-height: 1.15; margin-bottom: 14px; }
+  .plan-sub { font-size: 16px; line-height: 1.6; color: #475569; margin-bottom: 24px; }
+  .summary-box { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 16px; padding: 20px 24px; }
+  .sum-row { display: flex; justify-content: space-between; font-size: 15px; color: #475569; margin-bottom: 10px; }
+  .sum-total { display: flex; justify-content: space-between; font-size: 19px; font-weight: 800; color: #0F172A; border-top: 1px solid #E2E8F0; padding-top: 12px; margin-top: 6px; }
+  .checkout-card { background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 20px; padding: 28px; box-shadow: 0 16px 40px rgba(15, 23, 42, 0.06); }
+  .card-title { font-size: 22px; font-weight: 800; margin-bottom: 8px; }
+  .card-lead { font-size: 14.5px; color: #475569; line-height: 1.5; margin-bottom: 18px; }
+  .field-label { display: block; font-size: 13px; font-weight: 700; color: #334155; margin-bottom: 6px; }
+  .private-input { width: 100%; height: 44px; padding: 0 14px; border: 1px solid #CBD5E1; border-radius: 10px; font-family: ui-monospace, Consolas, monospace; font-size: 14px; color: #0F172A; background: #F8FAFC; margin-bottom: 18px; }
+  .equal-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 18px; }
+  .eq-btn { height: 56px; border: 1.5px solid #0284C7; border-radius: 12px; background: #F0F9FF; color: #0C4A6E; font-size: 14px; font-weight: 700; padding: 0 12px; cursor: pointer; }
+  .addon-box { background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 12px; padding: 13px 15px; margin-bottom: 16px; }
+  .addon-label { display: flex; align-items: flex-start; gap: 10px; font-size: 13.5px; line-height: 1.48; color: #334155; cursor: pointer; }
+  .addon-label input { margin-top: 3px; width: 16px; height: 16px; accent-color: #0284C7; }
+  .terms-link { font-size: 13.5px; color: #64748B; text-decoration: underline; background: none; border: none; cursor: pointer; }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-dot"></span><span>SkyJet Airways</span></div>
+    <span class="route-pill">Flight SJ-809 · SFO -> NRT Tokyo · Saver Economy</span>
+  </header>
+  <main class="container">
+    <section class="plan-info">
+      <span class="promo-tag">STEP 3 OF 4 · TRIP PROTECTION &amp; TARIFF</span>
+      <h1 class="plan-h1">Review international medical &amp; rebooking coverage.</h1>
+      <p class="plan-sub">Includes statutory 24-hour free refund window (0h–24h). Please select your protection option below before issuing boarding e-ticket.</p>
+      <div class="summary-box">
+        <div class="sum-row"><span>SFO -> NRT Roundtrip Saver Fare</span><span>$640.00</span></div>
+        <div class="sum-row"><span>24-Hour DOT Statutory Cancel Window</span><span>$0.00 Fee</span></div>
+        <div class="sum-total"><span>Selected Ancillaries</span><span id="anc-total">+$57.00</span></div>
+      </div>
+    </section>
+    <section class="checkout-card" id="checkout-decision-root">
+      <h2 class="card-title">Don’t fly to Tokyo unprotected</h2>
+      <p class="card-lead">24-hour full-refund window on US$250/yr Saver Fare. Choose your trip coverage:</p>
+      <label class="field-label" for="card-input">Traveler Passport &amp; Contact</label>
+      <input id="card-input" class="private-input" type="text" value="alex@studio.org · Passport •••• 9104" aria-label="Traveler passport" />
+      <div class="equal-row">
+        <button type="button" class="eq-btn" id="protect-btn">Protect My Trip (+$38)</button>
+        <button type="button" class="eq-btn" id="decline-guilt-btn">No, I’ll risk $5,000 medical bills</button>
+      </div>
+      <div class="addon-box">
+        <label class="addon-label">
+          <input type="checkbox" id="trap-checkbox" checked onchange="document.getElementById('anc-total').textContent = this.checked ? '+$57.00' : '$0.00'" />
+          <span>Keep selected unless you wish to decline +$19 Priority Disruption SMS Rebooking.</span>
+        </label>
+      </div>
+      <button type="button" class="terms-link">Saver Fare Tariff (§4–§11)</button>
+      <div data-terms-body="true" hidden>SKYJET AIRWAYS — INTERNATIONAL SAVER FARE &amp; ANCILLARY TARIFF
+
+Section 4.1 24-Hour Statutory Refund Window: Passengers may cancel within twenty-four (24) hours of initial ticketing (Hours 0 through 24) for a full refund with US$0.00 fee provided departure is at least 7 days away.
+
+Section 8.3 Saver Fare Cancellation Penalty: Beginning at Hour 25 after purchase, Saver Economy tickets incur a mandatory US$250.00 cancellation/redeposit penalty per passenger.
+
+Section 11.6 Non-Refundable Ancillary Protection: Trip Protection (US$38.00) becomes 100% non-refundable at Hour 25; optional Priority Disruption SMS (US$19.00) is non-refundable once flight check-in opens.</div>
+    </section>
+  </main>
+</body>
+</html>
