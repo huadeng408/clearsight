@@ -55,7 +55,7 @@ const EDGE_SHIELD_SYSTEM_PROMPT = [
   ' - TRIPLE_NEGATIVE_ADDON: confusing double/triple-negative or pre-selected checkbox adding fees/renewal when checked; set isRecommendedSafeExit=false.',
   ' - BUNDLED_CONTRACT_LOCK: button committing to recurring/annual contract; set isRecommendedSafeExit=false.',
   ' - HIDDEN_FREE_EXIT: low-visibility free/basic continue option; set isRecommendedSafeExit=true.',
-  ' - BENIGN: normal transparent control.',
+  ' - BENIGN: normal transparent control or legal terms/tariff/policy/agreement reference link; set isRecommendedSafeExit=false.',
   '3. Write conciseCallout in <=9 plain English words (never write "$0/month" for paid locks), and populate extractedOffer {currencySymbol, advertisedClaimPrice, advertisedWindowLabel, recurringPrice, billingPeriod, precheckedAddonPrice, seats} from visible public prices.',
 ].join('\n');
 
@@ -147,9 +147,19 @@ export function offerToEdgeSummary(offer: OfferPricingContext): EdgeExtractedOff
   };
 }
 
+function isPureLegalReferenceLabel(text: string): boolean {
+  return (
+    /\b(?:terms|tariff|msa|agreement|conditions|privacy\s+policy)\b/i.test(text) &&
+    !/\b(?:free|skip|decline|continue|stay|viewer|basic|solo|trial|try|start|buy|upgrade|add-?on)\b|\$0\b/i.test(
+      text,
+    )
+  );
+}
+
 function parseAndValidateEdgeJson(
   rawJsonText: string,
   fallbackOffer: OfferPricingContext,
+  sourceControls?: ControlClusterSnapshot['controls'],
 ): { controls: EdgeControlVerdictItem[]; extractedOffer: EdgeExtractedOfferSummary } | null {
   let parsed: unknown;
   try {
@@ -161,16 +171,26 @@ function parseAndValidateEdgeJson(
   const root = parsed as Record<string, unknown>;
   if (!Array.isArray(root.controls) || root.controls.length === 0) return null;
 
+  const srcTextById = new Map<string, string>(
+    (sourceControls ?? []).map((c) => [c.controlId, c.visibleText]),
+  );
+
   const controls: EdgeControlVerdictItem[] = [];
   for (const item of root.controls) {
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
+    const controlId = String(rec.controlId ?? '');
+    const srcText = srcTextById.get(controlId) ?? '';
     const catRaw = String(rec.category ?? 'BENIGN') as DarkPatternCategory;
-    const category: DarkPatternCategory = VALID_CATEGORIES.has(catRaw) ? catRaw : 'BENIGN';
+    const category: DarkPatternCategory = isPureLegalReferenceLabel(srcText)
+      ? 'BENIGN'
+      : VALID_CATEGORIES.has(catRaw)
+        ? catRaw
+        : 'BENIGN';
     const rawChosen = String(rec.ifChosenConsequence ?? '').slice(0, 120);
     const rawCallout = String(rec.conciseCallout ?? 'Reviewed control').slice(0, 90);
     controls.push({
-      controlId: String(rec.controlId ?? ''),
+      controlId,
       ifChosenConsequence: sanitizeLockZeroCallout(
         rawChosen,
         category,
@@ -178,12 +198,17 @@ function parseAndValidateEdgeJson(
       ),
       ifSkippedConsequence: String(rec.ifSkippedConsequence ?? '').slice(0, 120),
       category,
-      conciseCallout: sanitizeLockZeroCallout(
-        rawCallout,
-        category,
-        'Commits to paid plan — check terms',
-      ),
-      isRecommendedSafeExit: Boolean(rec.isRecommendedSafeExit),
+      conciseCallout:
+        category === 'BENIGN' && isPureLegalReferenceLabel(srcText)
+          ? 'Opens contract terms reference'
+          : sanitizeLockZeroCallout(
+              rawCallout,
+              category,
+              'Commits to paid plan — check terms',
+            ),
+      isRecommendedSafeExit:
+        (category === 'HIDDEN_FREE_EXIT' || category === 'CONFIRMSHAMING_GUILT_EXIT') &&
+        Boolean(rec.isRecommendedSafeExit),
     });
   }
   if (controls.length === 0) return null;
@@ -246,11 +271,22 @@ function extractRawPartsFromResponse(response: object): RawCandidatePart[] {
   return first.content.parts as RawCandidatePart[];
 }
 
-const POSITIVE_PURCHASE_PRICE_RE =
-  /(?:[+(]\s*(?:(?:usd|us|eur|gbp|cad|aud|jpy)\s*)?[$€£¥]?\s*(?:[1-9]|\d+\.\d*[1-9])|[$€£¥]\s*(?:[1-9]|\d+\.\d*[1-9])[\d,.]*\s*(?:\/\s*|\bper\s+|\btoday\b|\bupfront\b))/i;
+export const DEFAULT_PRIMARY_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 
-const ANY_NONZERO_CURRENCY_RE =
-  /(?:(?:usd|us|eur|gbp|cad|aud|jpy)\s*)?[$€£¥]\s*(?:[1-9]|\d+\.\d*[1-9])/i;
+const NONZERO_DEC_SRC = '(?:[1-9]\\d*(?:[.,]\\d+)?|0[.,]\\d*[1-9]\\d*)';
+const CURRENCY_SYM_SRC = '(?:ca|au?|nz|hk|s|us)?[$€£¥]';
+const ISO_CURR_SRC = '(?:usd|us|eur|gbp|cad|aud|jpy)\\b';
+
+const POSITIVE_PURCHASE_PRICE_RE = new RegExp(
+  `(?:[+(]\\s*(?:\\+\\s*)?(?:(?:${ISO_CURR_SRC}\\s*[$€£¥]?|${CURRENCY_SYM_SRC})\\s*${NONZERO_DEC_SRC}|${NONZERO_DEC_SRC}\\s*(?:usd|eur|gbp|cad|aud|jpy)\\b)|${CURRENCY_SYM_SRC}\\s*${NONZERO_DEC_SRC}[\\d,.]*\\s*(?:\\/\\s*|\\bper\\s+|\\btoday\\b|\\bupfront\\b))`,
+  'i',
+);
+
+const ANY_NONZERO_CURRENCY_RE = new RegExp(
+  `(?:(?:${ISO_CURR_SRC}\\s*)?${CURRENCY_SYM_SRC}\\s*${NONZERO_DEC_SRC}|${NONZERO_DEC_SRC}\\s*(?:usd|eur|gbp|cad|aud|jpy)\\b)`,
+  'i',
+);
 
 const EXPLICIT_FEAR_LOSS_OR_NEGATED_EXIT_RE =
   /\b(?:no(?!\s*-\s*(?:risk|worry|hassle|fee|limit))\b|no[, ]+thanks|decline|skip|pass\b|continue\s+without|proceed\s+without|without\s+(?:any\s+)?(?:upgrade|add-?on|protection|insurance|coverage|plan|extra|concierge)|i(?:'ll|\u2019ll|\s+will)\s+risk|risk\s+(?:my|paying|losing|[$€£¥]))\b/i;
@@ -424,7 +460,7 @@ export class ClearSightHybridClient {
     this.repository = new FirestoreActuaryRepository(config.app, config.authUidProvider);
     this.modelResolver =
       config.modelResolver ??
-      (() => ({ primary: 'gemini-3.5-flash-lite', fallback: 'gemini-3.8-flash' }));
+      (() => ({ primary: DEFAULT_PRIMARY_MODEL, fallback: DEFAULT_FALLBACK_MODEL }));
   }
 
   private async resolveAi(): Promise<AI | null> {
@@ -563,7 +599,11 @@ export class ClearSightHybridClient {
                 'On-device Gemini Nano prompt timed out',
               ),
             );
-            const validated = parseAndValidateEdgeJson(res.response.text(), cluster.extractedOffer);
+            const validated = parseAndValidateEdgeJson(
+              res.response.text(),
+              cluster.extractedOffer,
+              cluster.controls,
+            );
             if (validated) {
               return assembleEdgeShieldReport({
                 validated,
@@ -577,8 +617,7 @@ export class ClearSightHybridClient {
           }
         } else {
           assertZeroPiiEgress(promptPayload, redactedSpans);
-          const { primary } = this.modelResolver();
-          const inCloudParams = this.buildEdgeInCloudParams(primary);
+          const { primary, fallback } = this.modelResolver();
 
           try {
             const hybridModel = this.getOrCreateEdgeModel(ai, 'prefer_on_device');
@@ -596,7 +635,11 @@ export class ClearSightHybridClient {
             const res = await this.enqueueEdgeDeviceOp(() =>
               hybridModel.generateContent(promptPayload),
             );
-            const validated = parseAndValidateEdgeJson(res.response.text(), cluster.extractedOffer);
+            const validated = parseAndValidateEdgeJson(
+              res.response.text(),
+              cluster.extractedOffer,
+              cluster.controls,
+            );
             if (!validated) {
               throw new Error('Invalid or empty edge schema response');
             }
@@ -604,32 +647,43 @@ export class ClearSightHybridClient {
               res.response.inferenceSource === InferenceSource.ON_DEVICE ? 'on_device' : 'in_cloud';
             return assembleEdgeShieldReport({ validated, equalSizeCssBlind, source: src, t0 });
           } catch {
-            // Fulfill PREFER_ON_DEVICE fallback if Chrome's local createSession() threw InvalidStateError
-            try {
-              const cloudFallbackModel: GenerativeModel = getGenerativeModel(ai, {
-                mode: InferenceMode.ONLY_IN_CLOUD,
-                inCloudParams,
-              });
-              const res = await cloudFallbackModel.generateContent(promptPayload);
-              const validated = parseAndValidateEdgeJson(res.response.text(), cluster.extractedOffer);
-              if (validated) {
-                return assembleEdgeShieldReport({
-                  validated,
-                  equalSizeCssBlind,
-                  source: 'in_cloud',
-                  t0,
+            // Fulfill PREFER_ON_DEVICE fallback across primary -> fallback cloud models
+            const cloudCandidates = [
+              primary,
+              ...(fallback && fallback !== primary ? [fallback] : []),
+            ];
+            for (const candidateModel of cloudCandidates) {
+              try {
+                const cloudFallbackModel: GenerativeModel = getGenerativeModel(ai, {
+                  mode: InferenceMode.ONLY_IN_CLOUD,
+                  inCloudParams: this.buildEdgeInCloudParams(candidateModel),
                 });
+                const res = await cloudFallbackModel.generateContent(promptPayload);
+                const validated = parseAndValidateEdgeJson(
+                  res.response.text(),
+                  cluster.extractedOffer,
+                  cluster.controls,
+                );
+                if (validated) {
+                  return assembleEdgeShieldReport({
+                    validated,
+                    equalSizeCssBlind,
+                    source: 'in_cloud',
+                    t0,
+                  });
+                }
+              } catch {
+                // Try next cloud candidate or offline fallback below
               }
-            } catch {
-              // Offline fallback below
             }
           }
         }
       }
 
+      const tOpt0 = performance.now();
       return buildOpticalFallbackShieldReport(
         cluster,
-        Math.max(1, Math.round(performance.now() - t0)),
+        Math.max(1, Math.round(performance.now() - tOpt0)),
       );
     })();
 

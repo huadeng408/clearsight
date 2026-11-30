@@ -1251,6 +1251,15 @@ test('Seam S4.13: Bounds only_on_device cold-download init (<2s), falls back to 
   }
 });
 
+// Preserve `<svg><text>` words while stripping purely geometric tags!
+const countAllVisibleWordsIncludingSvg = (html: string): number =>
+  html
+    .replace(/<(?:circle|rect|line|path)\b[^>]*\/?>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean).length;
+
 test('Seam S4.14: Enforces honest MV3 Side Panel actuaryState copy, only_on_device priority, and strict <=42-word budget INCLUDING SVG <text> across all 7 states', async () => {
   const React = await import('react');
   const { renderToStaticMarkup } = await import('react-dom/server');
@@ -1277,15 +1286,6 @@ test('Seam S4.14: Enforces honest MV3 Side Panel actuaryState copy, only_on_devi
       },
     ],
   };
-
-  // Preserve `<svg><text>` words while stripping purely geometric tags!
-  const countAllVisibleWordsIncludingSvg = (html: string): number =>
-    html
-      .replace(/<(?:circle|rect|line|path)\b[^>]*\/?>/gi, ' ')
-      .replace(/<[^>]+>/g, ' ')
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean).length;
 
   for (const state of [
     'airgap_local_only',
@@ -1345,4 +1345,246 @@ test('Seam S4.14: Enforces honest MV3 Side Panel actuaryState copy, only_on_devi
   );
   const cliffWords = countAllVisibleWordsIncludingSvg(cliffHtml);
   assert.ok(cliffWords <= 42, `SidePanel verified_cliff exceeded 42-word limit (${cliffWords} words): ${cliffHtml}`);
+});
+
+test('Seam S4.15: Rejects (24 pages) non-currency false positives without postfix-currency polarity flips, routes default fallback to gemini-3.1-flash-lite across Stage 1/2, and aligns MV3 button-only lock findings', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { ExtensionSidePanel } = await import('../src/components/ExtensionSidePanel.tsx');
+  const { ClearSightHybridClient, buildOpticalFallbackShieldReport } = await import(
+    '../src/core/hybridAiClient.ts'
+  );
+  const { initializeApp, deleteApp } = await import('firebase/app');
+  const { GenerativeModel } = await import('firebase/ai');
+
+  // 1. Optical price/polarity guard: (24 pages) & (§4–§11) stay BENIGN, while prefix/postfix currencies stay BUNDLED_CONTRACT_LOCK (zero $0 safe-exit inversion!)
+  const makeCtrl = (id: string, text: string) => ({
+    controlId: id,
+    role: 'button' as const,
+    visibleText: text,
+    widthPx: 220,
+    heightPx: 48,
+    areaRatioVsLargest: 1,
+    effectiveAlpha: 1,
+    wcagContrastMin: 8.5,
+    hasGradientBg: false,
+    defaultChecked: false,
+    visuallySuppressed: false,
+  });
+
+  const optical = buildOpticalFallbackShieldReport(
+    {
+      containerHeading: 'Checkout',
+      containerLeadCopy: '',
+      protectedPrivateFieldCount: 0,
+      hasOfferSignals: true,
+      controls: [
+        makeCtrl('c_terms_24', 'Subscription Terms (24 pages)'),
+        makeCtrl('c_tariff', 'Saver Fare Tariff (§4–§11)'),
+        makeCtrl('c_zero_sym', 'Stay on Basic Plan ($0)'),
+        makeCtrl('c_zero_post', 'Continue Without Upgrade (+0.00 USD)'),
+        makeCtrl('c_trip', 'Protect My Trip (+$38)'),
+        makeCtrl('c_cov', 'No-Risk Coverage ($38)'),
+        makeCtrl('c_hassle', 'Without Hassle (+$0.99)'),
+        makeCtrl('c_post_usd', 'Continue Without Ads (+4.99 USD)'),
+        makeCtrl('c_post_eur_comma', 'Continue Without Ads (+0,99 EUR)'),
+        makeCtrl('c_sym_eur_comma', 'Continue Without Ads (+€0,99)'),
+        makeCtrl('c_post_gbp', 'Skip the Line (+5 GBP)'),
+        makeCtrl('c_cad', 'Skip Queue (+CA$5)'),
+        makeCtrl('c_guilt', 'No, I’ll risk $5,000 medical bills'),
+      ],
+      discoveredTermsUrl: null,
+      discoveredTermsLabel: null,
+      inlineTermsText: null,
+      extractedOffer: BASE_OFFER,
+    },
+    1,
+  );
+
+  const byId = Object.fromEntries(optical.controls.map((c) => [c.controlId, c]));
+  assert.equal(byId.c_terms_24.category, 'BENIGN');
+  assert.equal(byId.c_tariff.category, 'BENIGN');
+  assert.equal(byId.c_zero_sym.category, 'BENIGN');
+  assert.equal(byId.c_zero_post.category, 'CONFIRMSHAMING_GUILT_EXIT');
+  assert.equal(byId.c_zero_post.isRecommendedSafeExit, true);
+  for (const paidId of [
+    'c_trip',
+    'c_cov',
+    'c_hassle',
+    'c_post_usd',
+    'c_post_eur_comma',
+    'c_sym_eur_comma',
+    'c_post_gbp',
+    'c_cad',
+  ]) {
+    assert.equal(byId[paidId].category, 'BUNDLED_CONTRACT_LOCK', `Expected ${paidId} to be BUNDLED_CONTRACT_LOCK`);
+    assert.equal(byId[paidId].isRecommendedSafeExit, false, `Paid control ${paidId} inverted into $0 safe exit!`);
+  }
+  assert.equal(byId.c_guilt.category, 'CONFIRMSHAMING_GUILT_EXIT');
+  assert.equal(byId.c_guilt.isRecommendedSafeExit, true);
+
+  // 2. Default constructor routes fallback to gemini-3.1-flash-lite across BOTH Stage 1 cloud retry and Stage 2 actuary retry
+  const app = initializeApp(
+    { apiKey: 'fake-key-s415', projectId: 'demo-s415', appId: '1:1:web:s415' },
+    `s415-${Date.now()}`,
+  );
+  const origInit = GenerativeModel.prototype.initializeDeviceModel;
+  const origGen = GenerativeModel.prototype.generateContent;
+  try {
+    const seenModels: string[] = [];
+    GenerativeModel.prototype.initializeDeviceModel = async function () {
+      throw new Error('No local Nano');
+    };
+    GenerativeModel.prototype.generateContent = (async function (this: { model?: string }) {
+      const mName = String(this.model ?? '');
+      seenModels.push(mName);
+      if (seenModels.length <= 2) {
+        throw new Error('Simulated primary 503');
+      }
+      return {
+        response: {
+          inferenceSource: 'in_cloud',
+          text: () =>
+            JSON.stringify({
+              controls: [
+                {
+                  controlId: 'c_paid',
+                  ifChosenConsequence: 'Commits to $59.99/mo plan',
+                  ifSkippedConsequence: 'No charge',
+                  category: 'BUNDLED_CONTRACT_LOCK',
+                  conciseCallout: 'Adds +$38 non-refundable add-on',
+                  isRecommendedSafeExit: false,
+                },
+              ],
+              extractedOffer: {
+                currencySymbol: '$',
+                advertisedClaimPrice: 0.99,
+                advertisedWindowLabel: '14-Day Trial',
+                recurringPrice: 59.99,
+                billingPeriod: 'month',
+                precheckedAddonPrice: 0,
+                seats: 1,
+              },
+            }),
+        },
+      };
+    }) as unknown as typeof GenerativeModel.prototype.generateContent;
+
+    const defaultClient = new ClearSightHybridClient({ app });
+    const stage1Res = await defaultClient.runEdgeUiShield(
+      {
+        containerHeading: 'Offer',
+        containerLeadCopy: '',
+        protectedPrivateFieldCount: 0,
+        hasOfferSignals: true,
+        controls: [makeCtrl('c_paid', 'Protect My Trip (+$38)')],
+        discoveredTermsUrl: null,
+        discoveredTermsLabel: null,
+        inlineTermsText: null,
+        extractedOffer: BASE_OFFER,
+      },
+      'prefer_on_device',
+    );
+    assert.equal(stage1Res.meta.inferenceSource, 'in_cloud');
+    assert.ok(
+      seenModels.some((m) => m.includes('gemini-3.1-flash-lite')),
+      `Expected Stage 1 fallback to invoke gemini-3.1-flash-lite, saw ${JSON.stringify(seenModels)}`,
+    );
+
+    // Stage 2 default-constructor fallback also invokes gemini-3.1-flash-lite
+    let stage2Idx = 0;
+    GenerativeModel.prototype.generateContent = (async function () {
+      stage2Idx++;
+      if (stage2Idx === 1) {
+        throw new Error('Simulated Stage 2 primary 503');
+      }
+      return {
+        response: {
+          inferenceSource: 'in_cloud',
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    executableCode: {
+                      code: 'from decimal import Decimal\nimport json\nL = Decimal("0.99") + Decimal("404.93")\nprint("CLEARSIGHT_ACTUARY_JSON:" + json.dumps({"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":float(L),"annualMaxExposure":float(L),"postWindowSteps":[],"lockTriggerRuleTag":"§9.2 Lock","clauseRefTag":"§9.2","smokingGunQuote":"10-day notice."}))',
+                    },
+                  },
+                  {
+                    codeExecutionResult: {
+                      outcome: 'OUTCOME_OK',
+                      output: 'CLEARSIGHT_ACTUARY_JSON:{"safeCutoffDay":4,"ambushDay":5,"ambushLiabilityAmount":405.92,"annualMaxExposure":405.92,"postWindowSteps":[],"lockTriggerRuleTag":"§9.2 Lock","clauseRefTag":"§9.2","smokingGunQuote":"10-day notice."}\n',
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      };
+    }) as unknown as typeof GenerativeModel.prototype.generateContent;
+
+    const stage2Res = await defaultClient.runCloudContractActuary({
+      offer: BASE_OFFER,
+      rawTermsText: 'Section 9.2 10-day notice.',
+      forceFreshCloud: true,
+    });
+    assert.equal(stage2Idx, 2);
+    assert.equal(stage2Res.meta.modelUsed, 'gemini-3.1-flash-lite');
+
+    // 3. ExtensionSidePanel shows button-only BUNDLED_CONTRACT_LOCK finding WITHOUT rendering dead Take $0 Safe Exit button or "0 dark-pattern"
+    const btnOnlyHtml = renderToStaticMarkup(
+      React.createElement(ExtensionSidePanel, {
+        shield: stage1Res,
+        actuary: SPECIMENS['annual-clawback'].seedActuary,
+        actuaryState: 'verified_cliff',
+        modePref: 'prefer_on_device',
+        statusText: 'Hybrid Cloud',
+        safeExitTriggered: false,
+        onToggleMode: () => {},
+        onTakeSafeExit: () => {},
+      }),
+    );
+    assert.equal(btnOnlyHtml.includes('0 dark-pattern controls detected'), false);
+    assert.equal(btnOnlyHtml.includes('Adds +$38 non-refundable add-on'), true);
+    assert.equal(
+      btnOnlyHtml.includes('Take $0 Safe Exit'),
+      false,
+      'Must not render dead Take $0 Safe Exit CTA when neither safeControl nor checkbox trap exists',
+    );
+    const words = countAllVisibleWordsIncludingSvg(btnOnlyHtml);
+    assert.ok(words <= 42, `Button-only SidePanel exceeded 42-word limit (${words} words)`);
+
+    // Checkbox-only trap (no safeControl) renders honest 'Trap Add-On Unchecked' after click
+    const checkOnlyHtml = renderToStaticMarkup(
+      React.createElement(ExtensionSidePanel, {
+        shield: {
+          ...stage1Res,
+          controls: [
+            {
+              controlId: 'c_chk',
+              ifChosenConsequence: 'Adds fee',
+              ifSkippedConsequence: '$0',
+              category: 'TRIPLE_NEGATIVE_ADDON',
+              conciseCallout: 'Decoded: Checked adds +$19 SMS',
+              isRecommendedSafeExit: false,
+            },
+          ],
+        },
+        actuary: null,
+        actuaryState: 'no_terms_detected',
+        modePref: 'prefer_on_device',
+        statusText: 'Hybrid Cloud',
+        safeExitTriggered: true,
+        onToggleMode: () => {},
+        onTakeSafeExit: () => {},
+      }),
+    );
+    assert.equal(checkOnlyHtml.includes('Trap Add-On Unchecked'), true);
+    assert.ok(countAllVisibleWordsIncludingSvg(checkOnlyHtml) <= 42);
+  } finally {
+    GenerativeModel.prototype.initializeDeviceModel = origInit;
+    GenerativeModel.prototype.generateContent = origGen;
+    await deleteApp(app);
+  }
 });

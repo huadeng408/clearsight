@@ -7,10 +7,14 @@ import { initializeApp, getApps, type FirebaseApp } from 'firebase/app';
 import { CustomProvider, initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 import { getAuth, signInAnonymously } from 'firebase/auth';
 import { getRemoteConfig, fetchAndActivate, getValue } from 'firebase/remote-config';
-import { ClearSightHybridClient } from './hybridAiClient.ts';
+import {
+  ClearSightHybridClient,
+  DEFAULT_FALLBACK_MODEL,
+  DEFAULT_PRIMARY_MODEL,
+} from './hybridAiClient.ts';
 
-let primaryModel = 'gemini-3.5-flash-lite';
-let fallbackModel = 'gemini-3.8-flash';
+let primaryModel = DEFAULT_PRIMARY_MODEL;
+let fallbackModel = DEFAULT_FALLBACK_MODEL;
 
 function readRuntimeWebDebugToken(): string | boolean | null {
   if (typeof window === 'undefined') return null;
@@ -82,8 +86,8 @@ function initWebFirebaseApp(): FirebaseApp | null {
         const rc = getRemoteConfig(app);
         rc.settings.minimumFetchIntervalMillis = 300_000;
         rc.defaultConfig = {
-          clearsight_primary_model: 'gemini-3.5-flash-lite',
-          clearsight_fallback_model: 'gemini-3.8-flash',
+          clearsight_primary_model: DEFAULT_PRIMARY_MODEL,
+          clearsight_fallback_model: DEFAULT_FALLBACK_MODEL,
         };
         await fetchAndActivate(rc);
         const p = getValue(rc, 'clearsight_primary_model').asString();

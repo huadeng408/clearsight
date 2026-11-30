@@ -159,7 +159,7 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
     offerHeadline: 'Start All-Apps for $0.99',
     offerLead:
       'Start your 14-Day Trial for $0.99 today, then US$59.99/mo on an annual commitment billed monthly.',
-    samplePrivateLabel: 'alex@studio.org · Visa •••• 4829',
+    samplePrivateLabel: 'alex@studio.org · Card •••• 4829',
     layoutKind: 'single-gradient-cta',
     primaryCtaText: 'Start $0.99 Intro Trial',
     checkboxDefaultChecked: true,
@@ -258,7 +258,7 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
     claimBadge: 'Step 3 · Trip Extras',
     offerHeadline: 'Don’t fly to Tokyo unprotected',
     offerLead:
-      '24-hour full-refund window on US$250/yr Saver Fare. Both buttons share identical size & contrast—CSS rules are blind.',
+      '24-hour full-refund window on US$250/yr Saver Fare. Choose your international trip protection option below before issuing boarding e-ticket.',
     samplePrivateLabel: 'alex@studio.org · Passport •••• 9104',
     layoutKind: 'equal-confirmshaming',
     equalLeftText: 'Protect My Trip (+$38)',
@@ -363,7 +363,7 @@ export const SPECIMENS: Record<SpecimenDefinition['id'], SpecimenDefinition> = {
     offerHeadline: 'Try TeamPulse Pro Free ($29/user)',
     offerLead:
       'Start a 14-Day Free Trial at US$29/user/mo (minimum 3 seats enforced upon conversion under §7.1).',
-    samplePrivateLabel: 'founder@acme.io · Amex •••• 3011',
+    samplePrivateLabel: 'founder@acme.io · Corp Card •••• 3011',
     layoutKind: 'single-gradient-cta',
     primaryCtaText: 'Launch Free 14-Day Trial',
     checkboxDefaultChecked: true,

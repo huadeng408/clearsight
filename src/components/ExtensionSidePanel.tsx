@@ -92,8 +92,17 @@ export const ExtensionSidePanel: React.FC<ExtensionSidePanelProps> = ({
       (c) =>
         c.category === 'TRIPLE_NEGATIVE_ADDON' ||
         (c.category === 'BUNDLED_CONTRACT_LOCK' &&
-          /\b(checked|pre-selected|decoded|checkbox|add-?on|pack)\b/i.test(c.conciseCallout)),
+          /\b(checked|pre-checked|pre-selected|decoded|checkbox)\b/i.test(c.conciseCallout)),
     ) ?? null;
+  const secondaryFinding =
+    trapCheck ??
+    shield?.controls.find(
+      (c) =>
+        c.category === 'BUNDLED_CONTRACT_LOCK' &&
+        !c.isRecommendedSafeExit &&
+        c.controlId !== safeControl?.controlId,
+    ) ??
+    null;
 
   const validActuary =
     modePref !== 'only_on_device' &&
@@ -266,13 +275,13 @@ export const ExtensionSidePanel: React.FC<ExtensionSidePanelProps> = ({
                 <span>{capWords(safeControl.conciseCallout, 7)}</span>
               </div>
             )}
-            {trapCheck && (
+            {secondaryFinding && (
               <div className="cs-sp-check-item">
                 <Check size={16} color="#0D7A5F" strokeWidth={2.6} />
-                <span>{capWords(trapCheck.conciseCallout, 7)}</span>
+                <span>{capWords(secondaryFinding.conciseCallout, 7)}</span>
               </div>
             )}
-            {!safeControl && !trapCheck && (
+            {!safeControl && !secondaryFinding && (
               <div className="cs-sp-check-item">
                 <Check size={16} color="#0D7A5F" strokeWidth={2.6} />
                 <span>0 dark-pattern controls detected</span>
@@ -285,7 +294,13 @@ export const ExtensionSidePanel: React.FC<ExtensionSidePanelProps> = ({
       {/* Block 3: Single 52px Escape Button */}
       {shield && (safeControl || trapCheck) ? (
         <button type="button" className="cs-sp-escape-cta" onClick={onTakeSafeExit}>
-          <span>{safeExitTriggered ? 'Safe $0 Exit Highlighted' : 'Take $0 Safe Exit'}</span>
+          <span>
+            {safeExitTriggered
+              ? safeControl
+                ? 'Safe $0 Exit Highlighted'
+                : 'Trap Add-On Unchecked'
+              : 'Take $0 Safe Exit'}
+          </span>
           <ArrowRight size={17} strokeWidth={2.5} />
         </button>
       ) : null}

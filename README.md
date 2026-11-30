@@ -2,7 +2,7 @@
 
 **Live Web Application:** https://clearsight-hybrid-ai.web.app  
 **Zero-Setup Judge Test Kit:** https://clearsight-hybrid-ai.web.app/judge-kit/  
-**Chrome MV3 Extension Release:** [Download `clearsight-mv3-extension.zip` (v1.0.2)](https://github.com/huadeng408/clearsight/releases/latest)  
+**Chrome MV3 Extension Release:** [Download `clearsight-mv3-extension.zip` (v1.0.3)](https://github.com/huadeng408/clearsight/releases/latest)  
 **Built for:** Google Firebase `#BuildHybridAI` Hackathon (`@firebase/ai` Hybrid Inference SDK + Cloud Gemini Python Sandbox)
 
 ---
@@ -55,7 +55,7 @@ npm ci
 #    site and GitHub Release `clearsight-mv3-extension.zip` ship pre-bound to the production Firebase project):
 cp .env.example .env.local
 
-# 3. Run secret/hygiene guard, strict TypeScript check, 41 unit tests, Web build & MV3 Extension package
+# 3. Run secret/hygiene guard, strict TypeScript check, 42 unit tests, Web build & MV3 Extension package
 npm run ci
 ```
 

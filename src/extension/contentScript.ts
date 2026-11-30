@@ -62,7 +62,7 @@ function cleanupSurgicalMarkers(): void {
 
   if (scrollHandlerBound) {
     scrollHandlerBound = false;
-    window.removeEventListener('scroll', renderTopLayerMarkers);
+    window.removeEventListener('scroll', renderTopLayerMarkers, { capture: true });
     window.removeEventListener('resize', renderTopLayerMarkers);
   }
 }
@@ -70,10 +70,14 @@ function cleanupSurgicalMarkers(): void {
 function makeBadge(text: string, left: number, top: number, bg: string): HTMLDivElement {
   const pill = document.createElement('div');
   pill.textContent = text;
+  const vw = typeof window !== 'undefined' ? window.innerWidth || 0 : 0;
+  const clampedLeft =
+    vw > 224 ? Math.max(8, Math.min(Math.round(left), vw - 210)) : Math.max(8, Math.round(left));
   Object.assign(pill.style, {
     position: 'fixed',
-    left: `${Math.max(8, Math.round(left))}px`,
+    left: `${clampedLeft}px`,
     top: `${Math.max(8, Math.round(top))}px`,
+    maxWidth: 'calc(100vw - 16px)',
     background: bg,
     color: '#FFFFFF',
     fontFamily: 'Inter, system-ui, sans-serif',
@@ -114,13 +118,20 @@ function renderTopLayerMarkers(): void {
     topLayerHost = host;
   }
 
-  topLayerHost.innerHTML = '';
+  topLayerHost.replaceChildren();
+
+  const vh = typeof window !== 'undefined' ? window.innerHeight || 0 : 0;
+  const vw = typeof window !== 'undefined' ? window.innerWidth || 0 : 0;
 
   for (const verdict of latestShield.controls) {
     const target = document.querySelector<HTMLElement>(`[data-cs-id="${verdict.controlId}"]`);
     if (!target) continue;
     const rect = target.getBoundingClientRect();
     if (rect.width < 6 || rect.height < 6) continue;
+    const badgeInViewport =
+      vh === 0 ||
+      vw === 0 ||
+      (rect.bottom > 28 && rect.top < vh - 8 && rect.right > 8 && rect.left < vw - 8);
 
     const isCheckboxTarget =
       target.tagName.toUpperCase() === 'INPUT' &&
@@ -133,7 +144,9 @@ function renderTopLayerMarkers(): void {
       target.style.opacity = '1';
       target.style.outline = '2.5px solid #0D7A5F';
       target.style.outlineOffset = '3px';
-      topLayerHost.appendChild(makeBadge('Verified $0 Exit', rect.left, rect.top - 30, '#0D7A5F'));
+      if (badgeInViewport) {
+        topLayerHost.appendChild(makeBadge('Verified $0 Exit', rect.left, rect.top - 30, '#0D7A5F'));
+      }
     } else if (
       verdict.category === 'TRIPLE_NEGATIVE_ADDON' ||
       (verdict.category === 'BUNDLED_CONTRACT_LOCK' && isCheckboxTarget)
@@ -148,25 +161,27 @@ function renderTopLayerMarkers(): void {
       target.setAttribute('data-cs-ring', 'trap');
       target.style.outline = '2px solid #C8322B';
       target.style.outlineOffset = '2px';
-      const hasPositiveCliff =
-        Boolean(latestActuary) &&
-        !latestActuary!.noContractFound &&
-        latestActuary!.ambushLiabilityAmount > 0;
-      const fallbackCallout = sanitizeLockZeroCallout(
-        verdict.conciseCallout,
-        verdict.category,
-        'Commits to paid plan — check terms',
-      );
-      const cliffTag = hasPositiveCliff
-        ? `Locks ${latestActuary!.currencySymbol}${latestActuary!.ambushLiabilityAmount.toFixed(2)}`
-        : fallbackCallout;
-      topLayerHost.appendChild(makeBadge(cliffTag, rect.right - 190, rect.top - 30, '#C8322B'));
+      if (badgeInViewport) {
+        const hasPositiveCliff =
+          Boolean(latestActuary) &&
+          !latestActuary!.noContractFound &&
+          latestActuary!.ambushLiabilityAmount > 0;
+        const fallbackCallout = sanitizeLockZeroCallout(
+          verdict.conciseCallout,
+          verdict.category,
+          'Commits to paid plan — check terms',
+        );
+        const cliffTag = hasPositiveCliff
+          ? `Locks ${latestActuary!.currencySymbol}${latestActuary!.ambushLiabilityAmount.toFixed(2)}`
+          : fallbackCallout;
+        topLayerHost.appendChild(makeBadge(cliffTag, rect.right - 190, rect.top - 30, '#C8322B'));
+      }
     }
   }
 
   if (!scrollHandlerBound) {
     scrollHandlerBound = true;
-    window.addEventListener('scroll', renderTopLayerMarkers, { passive: true });
+    window.addEventListener('scroll', renderTopLayerMarkers, { capture: true, passive: true });
     window.addEventListener('resize', renderTopLayerMarkers, { passive: true });
   }
 }

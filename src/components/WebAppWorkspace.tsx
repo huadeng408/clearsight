@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { ArrowRight, Check, Eye, FileText, Lock, RefreshCw, ShieldCheck, Upload, X } from 'lucide-react';
+import { ArrowRight, Check, Eye, FileText, Lock, RefreshCw, ShieldCheck, Upload } from 'lucide-react';
 import { SPECIMENS, specimenToClusterSnapshot, type SpecimenDefinition } from '../core/specimens.ts';
 import { webHybridClient } from '../core/firebaseWebRuntime.ts';
 import { scanDecisionCluster } from '../core/domClusterResolver.ts';
@@ -10,6 +10,8 @@ import {
 import {
   fetchAndScrubVerifiedExternalUrl,
   inspectAndScrubPdfPayload,
+  PdfAirlockExtractionError,
+  PiiAirlockEgressError,
   scrubPersonalIdentifiers,
 } from '../core/piiAirlockGuard.ts';
 import { formatStage1EnginePill, formatStage2EnginePill } from '../core/telemetryLabels.ts';
@@ -43,14 +45,14 @@ export const WebAppWorkspace: React.FC = () => {
   );
 
   const [isCustomAudit, setIsCustomAudit] = useState<boolean>(false);
+  const [customHasVerifiedActuary, setCustomHasVerifiedActuary] = useState<boolean>(false);
   const [customBannerTitle, setCustomBannerTitle] = useState<string | null>(null);
   const [customSourceKind, setCustomSourceKind] = useState<'url' | 'pdf' | 'text'>('text');
   const [customRedactionCount, setCustomRedactionCount] = useState<number>(0);
   const [customAuditedUrl, setCustomAuditedUrl] = useState<string | null>(null);
 
   const [omniInput, setOmniInput] = useState<string>('');
-  const [attachedPdfName, setAttachedPdfName] = useState<string | null>(null);
-  const [attachedPdfBase64, setAttachedPdfBase64] = useState<string | null>(null);
+  const webRunSeqRef = useRef<number>(0);
 
   const [addonChecked, setAddonChecked] = useState<boolean>(currentSpec.checkboxDefaultChecked);
   const [safeExitChosen, setSafeExitChosen] = useState<boolean>(false);
@@ -60,15 +62,15 @@ export const WebAppWorkspace: React.FC = () => {
   const [showProofModal, setShowProofModal] = useState<boolean>(false);
 
   const selectSpecimen = (id: SpecimenDefinition['id']) => {
+    webRunSeqRef.current++;
     const spec = SPECIMENS[id];
     setActiveSpecimenId(id);
     setIsCustomAudit(false);
+    setCustomHasVerifiedActuary(false);
     setCustomBannerTitle(null);
     setCustomAuditedUrl(null);
     setCustomRedactionCount(0);
     setOmniInput('');
-    setAttachedPdfName(null);
-    setAttachedPdfBase64(null);
     setShieldReport(spec.seedShield);
     setActuaryReport(spec.seedActuary);
     setActiveTermsText(spec.fullTermsText);
@@ -97,6 +99,7 @@ export const WebAppWorkspace: React.FC = () => {
   };
 
   const triggerLiveVerification = async (forceFreshCloud = false) => {
+    const seq = ++webRunSeqRef.current;
     setIsRunningLive(true);
     setLiveError(null);
     setXrayActive(true);
@@ -112,7 +115,9 @@ export const WebAppWorkspace: React.FC = () => {
             unassumedOffer: true,
             forceFreshCloud,
           });
+          if (seq !== webRunSeqRef.current) return;
           setActuaryReport(liveActuary);
+          setCustomHasVerifiedActuary(true);
           setReportBakedAddonPrice(0);
         }
         return;
@@ -121,8 +126,17 @@ export const WebAppWorkspace: React.FC = () => {
       const cluster = captureLiveStage1DomCluster();
       const liveOffer = cluster.extractedOffer;
       const liveTerms = cluster.inlineTermsText || activeTermsText;
-      const [liveShield, liveActuary] = await Promise.all([
-        webHybridClient.runEdgeUiShield(cluster, modePref),
+      const shieldTask = webHybridClient.runEdgeUiShield(cluster, modePref).then((liveShield) => {
+        if (seq === webRunSeqRef.current) {
+          setActiveOffer(liveOffer);
+          if (liveOffer.precheckedAddonPrice > 0) {
+            setAddonUnitPrice(liveOffer.precheckedAddonPrice);
+          }
+          setShieldReport(liveShield);
+        }
+        return liveShield;
+      });
+      const actuaryTask =
         modePref === 'only_on_device'
           ? Promise.resolve(actuaryReport)
           : webHybridClient.runCloudContractActuary({
@@ -130,142 +144,222 @@ export const WebAppWorkspace: React.FC = () => {
               rawTermsText: liveTerms,
               unassumedOffer: false,
               forceFreshCloud,
-            }),
-      ]);
-      setActiveOffer(liveOffer);
-      if (liveOffer.precheckedAddonPrice > 0) {
-        setAddonUnitPrice(liveOffer.precheckedAddonPrice);
-      }
-      setShieldReport(liveShield);
+            });
+      const [, liveActuary] = await Promise.all([shieldTask, actuaryTask]);
+      if (seq !== webRunSeqRef.current) return;
       if (modePref !== 'only_on_device') {
         setActuaryReport(liveActuary);
         setReportBakedAddonPrice(liveOffer.precheckedAddonPrice);
       }
     } catch (err: unknown) {
-      setLiveError(String((err as Error)?.message ?? 'Live verification failed.'));
+      if (seq === webRunSeqRef.current) {
+        setLiveError(String((err as Error)?.message ?? 'Live verification failed.'));
+      }
     } finally {
-      setIsRunningLive(false);
+      if (seq === webRunSeqRef.current) {
+        setIsRunningLive(false);
+      }
+    }
+  };
+
+  const resetCustomAuditToSpecimen = () => {
+    setIsCustomAudit(false);
+    setCustomHasVerifiedActuary(false);
+    setCustomBannerTitle(null);
+    setCustomAuditedUrl(null);
+    setCustomRedactionCount(0);
+    setShieldReport(currentSpec.seedShield);
+    setActuaryReport(currentSpec.seedActuary);
+    setActiveTermsText(currentSpec.fullTermsText);
+    setActiveOffer({ ...currentSpec.offerContext });
+    setReportBakedAddonPrice(currentSpec.offerContext.precheckedAddonPrice);
+    setAddonUnitPrice(currentSpec.offerContext.precheckedAddonPrice);
+  };
+
+  const executeCustomSourceAudit = async (params: {
+    seq: number;
+    sourceKind: 'url' | 'pdf' | 'text';
+    bannerTitle: string;
+    scrubbedTerms: string;
+    redactionCount: number;
+  }) => {
+    const customOffer: OfferPricingContext = createUnassumedOfferContext();
+    let hasCloudActuary = false;
+    if (modePref !== 'only_on_device') {
+      const liveActuary = await webHybridClient.runCloudContractActuary({
+        offer: customOffer,
+        rawTermsText: params.scrubbedTerms,
+        externalTermsUrl: null,
+        pdfBase64NoPrefix: null, // Decompressed & scrubbed locally; 0 binary bytes sent!
+        unassumedOffer: true,
+        forceFreshCloud: false,
+      });
+      if (params.seq !== webRunSeqRef.current) return;
+      setActuaryReport(liveActuary);
+      hasCloudActuary = true;
+    }
+
+    if (params.seq !== webRunSeqRef.current) return;
+    setIsCustomAudit(true);
+    setCustomHasVerifiedActuary(hasCloudActuary);
+    setCustomSourceKind(params.sourceKind);
+    setCustomRedactionCount(params.redactionCount);
+    setCustomAuditedUrl(null);
+    setActiveTermsText(params.scrubbedTerms);
+    setCustomBannerTitle(params.bannerTitle);
+    setActiveOffer(customOffer);
+    setReportBakedAddonPrice(0);
+    setAddonUnitPrice(0);
+    setShieldReport({
+      controls: [],
+      extractedOffer: {
+        currencySymbol: customOffer.currencySymbol,
+        advertisedClaimPrice: customOffer.introPrice,
+        advertisedWindowLabel: 'Custom Source',
+        recurringPrice: customOffer.recurringPrice,
+        billingPeriod: customOffer.billingPeriod,
+        precheckedAddonPrice: customOffer.precheckedAddonPrice,
+        seats: customOffer.seats,
+      },
+      equalSizeCssBlindDetected: false,
+      meta: {
+        inferenceSource: 'optical_salience',
+        latencyMs: 1,
+        zeroNetworkBytes: true,
+        zeroPrivateInputsRead: true,
+      },
+    });
+  };
+
+  const auditPdfFile = async (file: File) => {
+    if (isRunningLive) return;
+    if (!/\.pdf$/i.test(file.name) && file.type !== 'application/pdf') {
+      setLiveError('Only contract PDF files (.pdf) can be audited by the local PDF Airlock.');
+      return;
+    }
+
+    const seq = ++webRunSeqRef.current;
+    setIsRunningLive(true);
+    setLiveError(null);
+    setXrayActive(true);
+    setOmniInput('');
+    void webHybridClient.warmupDeviceModel(modePref);
+
+    try {
+      const b64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const res = String(reader.result ?? '');
+          const commaIdx = res.indexOf(',');
+          resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+        };
+        reader.onerror = () => reject(new Error('Failed to read local PDF file.'));
+        reader.readAsDataURL(file);
+      });
+
+      const pdfAudit = inspectAndScrubPdfPayload(b64);
+      await executeCustomSourceAudit({
+        seq,
+        sourceKind: 'pdf',
+        bannerTitle: `PDF Audit: ${file.name}`,
+        scrubbedTerms: pdfAudit.scrubbedExtractedText,
+        redactionCount: pdfAudit.redactionCount,
+      });
+    } catch (err: unknown) {
+      if (seq === webRunSeqRef.current) {
+        if (
+          isCustomAudit &&
+          (err instanceof PdfAirlockExtractionError || err instanceof PiiAirlockEgressError)
+        ) {
+          resetCustomAuditToSpecimen();
+        }
+        setLiveError(String((err as Error)?.message ?? 'Contract X-Ray blocked by Fail-Closed Airlock.'));
+      }
+    } finally {
+      if (seq === webRunSeqRef.current) {
+        setIsRunningLive(false);
+      }
     }
   };
 
   const handlePdfSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    setAttachedPdfName(file.name);
-    const reader = new FileReader();
-    reader.onload = () => {
-      const res = String(reader.result ?? '');
-      const commaIdx = res.indexOf(',');
-      setAttachedPdfBase64(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
-    };
-    reader.readAsDataURL(file);
     e.target.value = '';
+    if (!file) return;
+    void auditPdfFile(file);
   };
 
-  const clearAttachedPdf = () => {
-    setAttachedPdfName(null);
-    setAttachedPdfBase64(null);
+  const handleOmniDragOver = (e: React.DragEvent<HTMLElement>) => {
+    const types = Array.from(e.dataTransfer?.types ?? []);
+    if (types.includes('Files')) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    }
+  };
+
+  const handleOmniDrop = (e: React.DragEvent<HTMLElement>) => {
+    const files = e.dataTransfer?.files;
+    if (!files || files.length === 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    void auditPdfFile(files[0]);
   };
 
   const handleOmniSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = omniInput.trim();
-    if (!trimmed && !attachedPdfBase64) {
+    if (!trimmed) {
       await triggerLiveVerification(false);
       return;
     }
 
+    const seq = ++webRunSeqRef.current;
     setIsRunningLive(true);
     setLiveError(null);
     setXrayActive(true);
     void webHybridClient.warmupDeviceModel(modePref);
     try {
       const isUrl = /^https?:\/\/\S+$/i.test(trimmed);
-      // If user submits an external URL, discard any previously attached PDF so inputs never cross-contaminate!
-      const pdfB64ForRun = isUrl ? null : attachedPdfBase64;
-      const pdfNameForRun = isUrl ? null : attachedPdfName;
-      if (isUrl && attachedPdfBase64) {
-        clearAttachedPdf();
-      }
-
-      // Inspect & scrub local text / PDF streams BEFORE touching any AI client (100% Fail-Closed!)
-      const textScrub = scrubPersonalIdentifiers(isUrl ? '' : trimmed);
-      let scrubbedCombinedTerms = textScrub.sanitizedText;
-      let totalRedactions = textScrub.redactionCount;
-
-      if (pdfB64ForRun) {
-        const pdfAudit = inspectAndScrubPdfPayload(pdfB64ForRun);
-        totalRedactions += pdfAudit.redactionCount;
-        scrubbedCombinedTerms = `${scrubbedCombinedTerms}\n${pdfAudit.scrubbedExtractedText}`.trim();
-      }
-
+      let scrubbedCombinedTerms = '';
+      let totalRedactions = 0;
       let resolvedRemotePdf = false;
-      let resolvedExternalUrlLabel: string | null = null;
+
       if (isUrl) {
         const fetchedUrl = await fetchAndScrubVerifiedExternalUrl(trimmed);
-        totalRedactions += fetchedUrl.redactionCount + fetchedUrl.urlRedactionCount;
+        totalRedactions = fetchedUrl.redactionCount + fetchedUrl.urlRedactionCount;
         scrubbedCombinedTerms = fetchedUrl.scrubbedPlainText;
         resolvedRemotePdf = fetchedUrl.isPdf;
-        resolvedExternalUrlLabel = trimmed;
+      } else {
+        const textScrub = scrubPersonalIdentifiers(trimmed);
+        scrubbedCombinedTerms = textScrub.sanitizedText;
+        totalRedactions = textScrub.redactionCount;
       }
 
-      // Custom Omni-Bar documents have no checkout DOM card; always pass unassumedOffer: true!
-      const customOffer: OfferPricingContext = createUnassumedOfferContext();
-
-      if (modePref !== 'only_on_device') {
-        const liveActuary = await webHybridClient.runCloudContractActuary({
-          offer: customOffer,
-          rawTermsText: scrubbedCombinedTerms,
-          externalTermsUrl: null,
-          pdfBase64NoPrefix: null, // Decompressed & scrubbed locally above; 0 binary bytes sent!
-          unassumedOffer: true,
-          forceFreshCloud: false,
-        });
-        setActuaryReport(liveActuary);
-      }
-
-      const nextSourceKind: 'url' | 'pdf' | 'text' =
-        pdfB64ForRun || resolvedRemotePdf ? 'pdf' : resolvedExternalUrlLabel ? 'url' : 'text';
-      setIsCustomAudit(true);
-      setCustomSourceKind(nextSourceKind);
-      setCustomRedactionCount(totalRedactions);
-      setCustomAuditedUrl(null);
-      setActiveTermsText(scrubbedCombinedTerms);
-      setCustomBannerTitle(
-        pdfNameForRun
-          ? `PDF Audit: ${pdfNameForRun}`
-          : resolvedRemotePdf
-            ? 'Remote PDF Audit (Scrubbed Locally)'
-            : resolvedExternalUrlLabel
-              ? 'External Terms Audit (Scrubbed Locally)'
-              : scrubbedCombinedTerms.slice(0, 52),
-      );
-      setActiveOffer(customOffer);
-      setReportBakedAddonPrice(0);
-      setAddonUnitPrice(0);
-      setShieldReport({
-        controls: [],
-        extractedOffer: {
-          currencySymbol: customOffer.currencySymbol,
-          advertisedClaimPrice: customOffer.introPrice,
-          advertisedWindowLabel: 'Custom Source',
-          recurringPrice: customOffer.recurringPrice,
-          billingPeriod: customOffer.billingPeriod,
-          precheckedAddonPrice: customOffer.precheckedAddonPrice,
-          seats: customOffer.seats,
-        },
-        equalSizeCssBlindDetected: false,
-        meta: {
-          inferenceSource: 'optical_salience',
-          latencyMs: 1,
-          zeroNetworkBytes: true,
-          zeroPrivateInputsRead: true,
-        },
+      await executeCustomSourceAudit({
+        seq,
+        sourceKind: resolvedRemotePdf ? 'pdf' : isUrl ? 'url' : 'text',
+        bannerTitle: resolvedRemotePdf
+          ? 'Remote PDF Audit (Scrubbed Locally)'
+          : isUrl
+            ? 'External Terms Audit (Scrubbed Locally)'
+            : scrubbedCombinedTerms.slice(0, 52),
+        scrubbedTerms: scrubbedCombinedTerms,
+        redactionCount: totalRedactions,
       });
     } catch (err: unknown) {
-      setLiveError(String((err as Error)?.message ?? 'Contract X-Ray blocked by Fail-Closed Airlock.'));
+      if (seq === webRunSeqRef.current) {
+        if (
+          isCustomAudit &&
+          (err instanceof PdfAirlockExtractionError || err instanceof PiiAirlockEgressError)
+        ) {
+          resetCustomAuditToSpecimen();
+        }
+        setLiveError(String((err as Error)?.message ?? 'Contract X-Ray blocked by Fail-Closed Airlock.'));
+      }
     } finally {
-      setIsRunningLive(false);
+      if (seq === webRunSeqRef.current) {
+        setIsRunningLive(false);
+      }
     }
   };
 
@@ -378,7 +472,12 @@ export const WebAppWorkspace: React.FC = () => {
           )}
         </h1>
 
-        <form className="cs-omni-bar" onSubmit={(e) => void handleOmniSubmit(e)}>
+        <form
+          className="cs-omni-bar"
+          onSubmit={(e) => void handleOmniSubmit(e)}
+          onDragOver={handleOmniDragOver}
+          onDrop={handleOmniDrop}
+        >
           <input
             type="text"
             className="cs-omni-input"
@@ -389,29 +488,17 @@ export const WebAppWorkspace: React.FC = () => {
             data-testid="omni-smart-input"
           />
 
-          {attachedPdfName ? (
-            <button
-              type="button"
-              className="cs-omni-pdf-btn"
-              onClick={clearAttachedPdf}
-              title={`Remove attached PDF (${attachedPdfName})`}
-            >
-              <span>PDF Ready</span>
-              <X size={14} />
-            </button>
-          ) : (
-            <label className="cs-omni-pdf-btn" title="Attach subscription contract PDF (locally decompressed & scrubbed)">
-              <Upload size={14} />
-              <span>PDF</span>
-              <input
-                type="file"
-                accept="application/pdf"
-                hidden
-                onChange={handlePdfSelect}
-                data-testid="omni-pdf-input"
-              />
-            </label>
-          )}
+          <label className="cs-omni-pdf-btn" title="Attach or drop subscription contract PDF (locally decompressed & scrubbed)">
+            <Upload size={14} />
+            <span>PDF</span>
+            <input
+              type="file"
+              accept="application/pdf"
+              hidden
+              onChange={handlePdfSelect}
+              data-testid="omni-pdf-input"
+            />
+          </label>
 
           <button
             type="submit"
@@ -673,6 +760,17 @@ export const WebAppWorkspace: React.FC = () => {
                 <span>{isRunningLive ? 'Running Hybrid X-Ray…' : 'Run Hybrid X-Ray'}</span>
                 <ArrowRight size={17} />
               </button>
+            </div>
+          ) : isCustomAudit && !customHasVerifiedActuary ? (
+            <div className="cs-standby-panel" data-testid="airgap-custom-panel">
+              <div className="cs-standby-icon" style={{ background: 'var(--jade-bg)', color: 'var(--jade)' }}>
+                <Lock size={24} />
+              </div>
+              <h3 className="cs-standby-title">Strict Air-Gap Active</h3>
+              <p className="cs-standby-copy">
+                Local PII Airlock scrubbed this custom document on-device with 0 network bytes. Switch
+                to Hybrid Mode and click Live X-Ray to compute Cloud Python Decimal liability.
+              </p>
             </div>
           ) : (
             <TruthGapCliffHero
